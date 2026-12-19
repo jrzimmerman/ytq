@@ -10,8 +10,10 @@ Guidance for coding agents working in this repository.
   fails because `libsqlite3-sys` (pulled in by `rusqlite`'s `bundled` feature) uses
   `cfg_select!`. Raise it only when something actually requires it, and update the
   pinned toolchain in `.github/workflows/ci.yml` in the same change.
-- The app is offline-first. Network access is only used for explicit metadata/category
-  fetch operations.
+- Keep the app lightweight and offline-first. Network access is only used for explicit
+  metadata/category fetch operations. Put networked, scheduled or account-linked features
+  in a companion tool such as youtube-tab-manager, or in a separate repository that talks
+  to ytq. Never make an existing ytq command depend on the network.
 
 ## Before Considering Work Complete
 
