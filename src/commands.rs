@@ -7,8 +7,8 @@ use crate::stats::DateRange;
 use crate::{outln, paths, stats, store, youtube, youtube_api};
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
 use colored::Colorize;
+use jiff::{Timestamp, ZonedDateTime, civil::Date, tz::TimeZone};
 use unicode_width::UnicodeWidthStr;
 
 const SEARCH_DEFAULT_CAP: usize = 20;
@@ -26,14 +26,14 @@ pub fn add(input: &str) -> Result<()> {
     let video = Video {
         id: id.clone(),
         url,
-        added_at: Utc::now(),
+        added_at: Timestamp::now(),
     };
 
     let added = db.add_video(&video)?;
 
     if added {
         let event = Event {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             action: Action::Queued,
             video_id: id.clone(),
             time_in_queue_sec: None,
@@ -88,11 +88,11 @@ pub fn next(target: Option<&str>, selection: &SelectionArgs) -> Result<()> {
 
 fn open_and_record_watch(db: &Db, paths: &paths::AppPaths, removed: RemovedVideo) -> Result<()> {
     let video = &removed.video;
-    let duration = Utc::now().signed_duration_since(video.added_at);
-    let sec_in_queue = duration.num_seconds().max(0);
+    let duration = Timestamp::now().duration_since(video.added_at);
+    let sec_in_queue = duration.as_secs().max(0);
 
     let event = Event {
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         action: Action::Watched,
         video_id: video.id.clone(),
         time_in_queue_sec: Some(sec_in_queue),
@@ -135,7 +135,7 @@ pub fn remove(target: &str) -> Result<()> {
     let video = &removed.video;
 
     let event = Event {
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         action: Action::Skipped,
         video_id: video.id.clone(),
         time_in_queue_sec: None,
@@ -291,9 +291,12 @@ fn print_list_enriched(
         chan_w = channel_width,
     );
 
+    let zone = TimeZone::system();
     for (i, v) in queue.iter().enumerate() {
-        let local_time: DateTime<Local> = DateTime::from(v.added_at);
-        let added = local_time.format("%Y-%m-%d %H:%M").to_string();
+        let added = zone
+            .to_datetime(v.added_at)
+            .strftime("%Y-%m-%d %H:%M")
+            .to_string();
 
         match metadata.get(&v.id) {
             Some(meta) if meta.unavailable => {
@@ -392,10 +395,10 @@ pub fn stats(
     wrapped: bool,
     all_time: bool,
     week: bool,
-    month: Option<Option<(i32, u32)>>,
-    year: Option<Option<i32>>,
-    from: Option<NaiveDate>,
-    to: Option<NaiveDate>,
+    month: Option<Option<(i16, i8)>>,
+    year: Option<Option<i16>>,
+    from: Option<Date>,
+    to: Option<Date>,
 ) -> Result<()> {
     let paths = paths::AppPaths::init()?;
     let db = Db::open(&paths.db_file)?;
@@ -445,10 +448,10 @@ pub fn stats(
 fn resolve_date_range(
     all_time: bool,
     week: bool,
-    month: Option<Option<(i32, u32)>>,
-    year: Option<Option<i32>>,
-    from: Option<NaiveDate>,
-    to: Option<NaiveDate>,
+    month: Option<Option<(i16, i8)>>,
+    year: Option<Option<i16>>,
+    from: Option<Date>,
+    to: Option<Date>,
 ) -> Result<DateRange> {
     if week {
         return Ok(DateRange::last_days(7));
@@ -478,8 +481,7 @@ fn resolve_date_range(
         if matches!((from, to), (Some(from), Some(to)) if from > to) {
             bail!("--from date must not be later than --to date");
         }
-        return DateRange::custom(from, to)
-            .ok_or_else(|| anyhow::anyhow!("failed to build custom date range"));
+        return Ok(DateRange::custom(from, to));
     }
 
     if all_time {
@@ -487,7 +489,7 @@ fn resolve_date_range(
     }
 
     // Default: current year (in local time)
-    let current_year = Local::now().year();
+    let current_year = ZonedDateTime::now().year();
     DateRange::specific_year(current_year)
         .ok_or_else(|| anyhow::anyhow!("failed to build date range for current year"))
 }
@@ -683,7 +685,7 @@ pub fn fetch(
     //     write/refresh a tombstone so we don't keep retrying on every run.
     // Fetched rows are already persisted above; only tombstones remain.
     let mut upsert_batch: Vec<VideoMeta> = Vec::new();
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut preserved_ids: Vec<&str> = Vec::new();
     let mut newly_tombstoned_ids: Vec<&str> = Vec::new();
     for id in &missing_ids {

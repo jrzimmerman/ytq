@@ -6,7 +6,7 @@ use crate::models::VideoMeta;
 use crate::youtube;
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use regex::Regex;
 use serde_json::Value;
 
@@ -120,7 +120,7 @@ where
             .as_array()
             .context("unexpected API response: missing 'items' array")?;
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut chunk_metadata = Vec::with_capacity(items.len());
 
         for item in items {
@@ -155,7 +155,7 @@ where
 
             let published_at = snippet["publishedAt"]
                 .as_str()
-                .and_then(|s| s.parse::<DateTime<Utc>>().ok())
+                .and_then(|s| s.parse::<Timestamp>().ok())
                 .unwrap_or(now);
 
             let category_id = snippet["categoryId"]

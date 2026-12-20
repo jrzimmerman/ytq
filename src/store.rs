@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::models::{Config, Event};
 
 use anyhow::{Context, Result};
-use chrono::Datelike;
+use jiff::tz::TimeZone;
 
 pub fn load_config(path: &Path) -> Result<Config> {
     let data = match fs::read_to_string(path) {
@@ -27,8 +27,9 @@ pub fn save_config(path: &Path, config: &Config) -> Result<()> {
 }
 
 pub fn log_event(history_dir: &Path, event: &Event) -> Result<()> {
-    let year = event.timestamp.year();
-    let month = event.timestamp.month();
+    // Partitioned by UTC month, so a change of time zone never moves an event.
+    let date = TimeZone::UTC.to_datetime(event.timestamp).date();
+    let (year, month) = (date.year(), date.month());
 
     // Partition: ~/.local/share/ytq/history/2026-01.jsonl
     let log_file_path = history_dir.join(format!("{year}-{month:02}.jsonl"));
@@ -177,7 +178,7 @@ fn write_atomic(path: &Path, data: &str, private: bool) -> Result<()> {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use chrono::{TimeZone, Utc};
+    use jiff::Timestamp;
 
     use super::*;
     use crate::models::Action;
@@ -217,13 +218,13 @@ mod tests {
         let dir = temp_dir("history");
         let path = dir.join("2025-01.jsonl");
         let later = Event {
-            timestamp: Utc.with_ymd_and_hms(2025, 1, 2, 0, 0, 0).unwrap(),
+            timestamp: "2025-01-02T00:00:00Z".parse::<Timestamp>().unwrap(),
             action: Action::Watched,
             video_id: "bbbbbbbbbb2".to_string(),
             time_in_queue_sec: Some(10),
         };
         let earlier = Event {
-            timestamp: Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap(),
+            timestamp: "2025-01-01T00:00:00Z".parse::<Timestamp>().unwrap(),
             action: Action::Queued,
             video_id: "aaaaaaaaaa1".to_string(),
             time_in_queue_sec: None,
