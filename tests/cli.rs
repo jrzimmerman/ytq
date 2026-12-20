@@ -1072,6 +1072,24 @@ fn stats_dates_accept_unpadded_parts_and_bare_rolling_periods() {
     }
 }
 
+// `Date` and `Timestamp` do not end on the same day, so the last dates the flags
+// accept must not turn into an error.
+#[test]
+fn stats_accepts_the_last_four_digit_dates() {
+    let env = TestEnv::new("stats-last-dates");
+    env.ok(&["add", "aaaaaaaaaa1"]);
+    for args in [
+        &["stats", "--year", "9999"][..],
+        &["stats", "--month", "9999-12"],
+        &["stats", "--from", "9999-12-31"],
+    ] {
+        let stats = env.ok(args);
+        assert!(stats.contains("Videos Added:          0"), "{stats}");
+    }
+    let stats = env.ok(&["stats", "--to", "9999-12-31"]);
+    assert!(stats.contains("Videos Added:          1"), "{stats}");
+}
+
 #[test]
 fn deprecated_all_flags_still_work_are_hidden_and_warn_on_stderr() {
     let env = TestEnv::new("deprecated-all");
@@ -1558,4 +1576,116 @@ fn data_directories_are_created_on_first_use() {
 
     assert!(Path::new(&env.data_dir().join("ytq.db")).exists());
     assert!(env.data_dir().join("history").is_dir());
+}
+
+/// Writes raw history lines into the monthly file.
+fn write_history(env: &TestEnv, month: &str, lines: &[&str]) {
+    let history_dir = env.data_dir().join("history");
+    fs::create_dir_all(&history_dir).unwrap();
+    fs::write(
+        history_dir.join(format!("{month}.jsonl")),
+        lines.join("\n") + "\n",
+    )
+    .unwrap();
+}
+
+fn tz_stdout(env: &TestEnv, zone: &str, args: &[&str]) -> String {
+    let output = env.command().env("TZ", zone).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+// Existing queues must stay readable. The timestamp shapes here are the ones the
+// chrono-based releases wrote: a space and `+00:00` in SQLite, `T` and `Z` in JSON.
+#[test]
+fn data_written_by_chrono_releases_is_still_read_and_updated() {
+    let env = TestEnv::new("chrono-data");
+    env.ok(&["add", "aaaaaaaaaa1"]);
+    env.ok(&["add", "bbbbbbbbbb2"]);
+    fs::remove_dir_all(env.data_dir().join("history")).unwrap();
+    write_history(
+        &env,
+        "2025-12",
+        &[
+            r#"{"timestamp":"2025-12-20T02:50:01.358913Z","action":"Queued","video_id":"aaaaaaaaaa1","time_in_queue_sec":null}"#,
+            r#"{"timestamp":"2025-12-20T02:50:01.368493Z","action":"Queued","video_id":"bbbbbbbbbb2","time_in_queue_sec":null}"#,
+        ],
+    );
+    let db = rusqlite::Connection::open(env.data_dir().join("ytq.db")).unwrap();
+    db.execute_batch(
+        "UPDATE queue SET added_at = '2025-12-20 02:50:01.358692+00:00';
+         INSERT INTO metadata (id, title, channel, channel_id, duration, duration_seconds,
+             published_at, category_id, tags, fetched_at, unavailable)
+         VALUES ('aaaaaaaaaa1', 'Old favorite', 'Archive', 'UCtest', 'PT3M33S', 213,
+             '2009-10-25 06:57:33+00:00', '10', '[]', '2025-12-20 02:50:01.358692+00:00', 0);",
+    )
+    .unwrap();
+
+    let list = utc_stdout(&env, &["list"]);
+    assert!(list.contains("Old favorite"), "{list}");
+    assert!(list.contains("2025-12-20 02:50"), "{list}");
+
+    // Removing reads the old row back and appends to the history beside the old lines.
+    env.ok(&["remove", "bbbbbbbbbb2"]);
+    env.ok(&["add", "cccccccccc3"]);
+    let stats = utc_stdout(&env, &["stats", "--all-time"]);
+    assert!(stats.contains("Videos Added:          3"), "{stats}");
+    assert!(stats.contains("Removed Without Open:  1"), "{stats}");
+    let list = utc_stdout(&env, &["list"]);
+    assert!(list.contains("2025-12-20 02:50"), "{list}");
+    assert!(list.contains("cccccccccc3"), "{list}");
+}
+
+// STATS.md: stats run on UTC and group by local date, weekday and time of day.
+#[test]
+fn stats_and_list_group_by_the_local_time_zone() {
+    let env = TestEnv::new("local-zone");
+    env.ok(&["add", "aaaaaaaaaa1"]);
+    fs::remove_dir_all(env.data_dir().join("history")).unwrap();
+    // Saturday 21:30 in New York in winter, and Tuesday 23:00 there in summer.
+    write_history(
+        &env,
+        "2026-03",
+        &[
+            r#"{"timestamp":"2026-03-01T02:30:00Z","action":"Watched","video_id":"aaaaaaaaaa1","time_in_queue_sec":60}"#,
+            r#"{"timestamp":"2026-07-01T03:00:00Z","action":"Watched","video_id":"bbbbbbbbbb2","time_in_queue_sec":60}"#,
+        ],
+    );
+    let db = rusqlite::Connection::open(env.data_dir().join("ytq.db")).unwrap();
+    db.execute("UPDATE queue SET added_at = '2026-03-01T02:30:00Z'", [])
+        .unwrap();
+    let zone = "America/New_York";
+
+    let list = tz_stdout(&env, zone, &["list"]);
+    assert!(list.contains("2026-02-28 21:30"), "{list}");
+
+    let february = tz_stdout(&env, zone, &["stats", "--wrapped", "--month", "2026-02"]);
+    assert!(february.contains("2026-02-01 to 2026-02-28"), "{february}");
+    assert!(february.contains("Viewing Sessions:      1"), "{february}");
+    assert!(february.contains("(100% on weekends)"), "{february}");
+
+    let june = tz_stdout(&env, zone, &["stats", "--wrapped", "--month", "2026-06"]);
+    assert!(june.contains("Viewing Sessions:      1"), "{june}");
+    assert!(june.contains("Busiest Day:           2026-06-30"), "{june}");
+}
+
+// Cuba moves its clocks forward at midnight, so 2026-03-08 begins at 01:00 there.
+#[test]
+fn a_day_without_a_local_midnight_still_bounds_a_stats_range() {
+    let env = TestEnv::new("skipped-midnight");
+    write_history(
+        &env,
+        "2026-03",
+        &[
+            r#"{"timestamp":"2026-03-08T04:59:59Z","action":"Watched","video_id":"aaaaaaaaaa1","time_in_queue_sec":60}"#,
+            r#"{"timestamp":"2026-03-08T05:00:00Z","action":"Watched","video_id":"bbbbbbbbbb2","time_in_queue_sec":60}"#,
+        ],
+    );
+    let stats = tz_stdout(&env, "America/Havana", &["stats", "--from", "2026-03-08"]);
+    assert!(stats.contains("Since 2026-03-08"), "{stats}");
+    assert!(stats.contains("Viewing Sessions:      1"), "{stats}");
 }

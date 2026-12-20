@@ -199,13 +199,13 @@ Queue and metadata storage migrated from JSON files to a single SQLite database 
 
 1. **Hot-path writes are O(1)** — `add`, `next`, `remove`, `random` issue a single indexed SQL statement instead of rewriting the full queue file.
 2. **No async runtime** — Uses `rusqlite` (synchronous), matching ytq's existing synchronous design. No tokio dependency.
-3. **Bundled SQLite** — `rusqlite` is built with `features = ["bundled", "chrono"]` so users have zero runtime dependencies and `DateTime<Utc>` round-trips natively.
+3. **Bundled SQLite** — `rusqlite` is built with `features = ["bundled", "jiff"]` so users have zero runtime dependencies and `jiff::Timestamp` round-trips natively.
 4. **Event log stays as JSONL** — Append-only history doesn't benefit from a database; partitioned monthly files remain.
 
 ### Implementation Phases
 
 - [x] **Phase 1: Database module**
-  - [x] Add `rusqlite` with bundled SQLite and chrono support
+  - [x] Add `rusqlite` with bundled SQLite and jiff support
   - [x] Remove `fd-lock` dependency
   - [x] New `src/db.rs` with `Db` struct, schema init, PRAGMAs (WAL, foreign_keys)
   - [x] In-memory test harness via `Connection::open_in_memory()`

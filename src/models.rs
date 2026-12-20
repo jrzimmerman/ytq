@@ -1,6 +1,6 @@
 use std::env;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -63,7 +63,7 @@ impl Config {
 pub struct Video {
     pub id: String,
     pub url: String,
-    pub added_at: DateTime<Utc>,
+    pub added_at: Timestamp,
 }
 
 /// Video metadata fetched from the YouTube Data API v3.
@@ -78,10 +78,10 @@ pub struct VideoMeta {
     pub channel_id: String,
     pub duration: String,
     pub duration_seconds: u64,
-    pub published_at: DateTime<Utc>,
+    pub published_at: Timestamp,
     pub category_id: String,
     pub tags: Vec<String>,
-    pub fetched_at: DateTime<Utc>,
+    pub fetched_at: Timestamp,
     #[serde(default)]
     pub unavailable: bool,
 }
@@ -95,7 +95,7 @@ pub enum Action {
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Event {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub action: Action,
     pub video_id: String,
     pub time_in_queue_sec: Option<i64>,
@@ -209,7 +209,7 @@ mod tests {
         let video = Video {
             id: "dQw4w9WgXcQ".to_string(),
             url: "https://youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
-            added_at: Utc::now(),
+            added_at: Timestamp::now(),
         };
 
         let json = serde_json::to_string(&video).unwrap();
@@ -228,10 +228,10 @@ mod tests {
             channel_id: "UCuAXFkgsw1L7xaCfnd5JJOw".to_string(),
             duration: "PT3M33S".to_string(),
             duration_seconds: 213,
-            published_at: Utc::now(),
+            published_at: Timestamp::now(),
             category_id: "10".to_string(),
             tags: vec!["rick astley".to_string(), "music".to_string()],
-            fetched_at: Utc::now(),
+            fetched_at: Timestamp::now(),
             unavailable: false,
         };
 
@@ -272,10 +272,10 @@ mod tests {
             channel_id: String::new(),
             duration: String::new(),
             duration_seconds: 0,
-            published_at: Utc::now(),
+            published_at: Timestamp::now(),
             category_id: String::new(),
             tags: vec![],
-            fetched_at: Utc::now(),
+            fetched_at: Timestamp::now(),
             unavailable: true,
         };
 

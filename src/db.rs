@@ -6,7 +6,7 @@ use crate::models::{Video, VideoMeta};
 use crate::selection::Selection;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, ToSql, functions::FunctionFlags, params};
 
 pub enum SelectionOrder {
@@ -429,10 +429,10 @@ fn row_to_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<VideoMeta> {
         channel_id: row.get(3)?,
         duration: row.get(4)?,
         duration_seconds,
-        published_at: row.get::<_, DateTime<Utc>>(6)?,
+        published_at: row.get::<_, Timestamp>(6)?,
         category_id: row.get(7)?,
         tags,
-        fetched_at: row.get::<_, DateTime<Utc>>(9)?,
+        fetched_at: row.get::<_, Timestamp>(9)?,
         unavailable: unavailable != 0,
     })
 }
@@ -462,7 +462,7 @@ mod tests {
         Video {
             id: id.to_string(),
             url: format!("https://www.youtube.com/watch?v={id}"),
-            added_at: Utc::now(),
+            added_at: Timestamp::now(),
         }
     }
 
@@ -474,10 +474,10 @@ mod tests {
             channel_id: "UCxxx".to_string(),
             duration: "PT1M".to_string(),
             duration_seconds: 60,
-            published_at: Utc::now(),
+            published_at: Timestamp::now(),
             category_id: "10".to_string(),
             tags: vec!["a".to_string(), "b".to_string()],
-            fetched_at: Utc::now(),
+            fetched_at: Timestamp::now(),
             unavailable: false,
         }
     }

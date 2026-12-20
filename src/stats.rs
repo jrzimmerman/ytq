@@ -3,27 +3,32 @@ use std::collections::HashMap;
 use crate::models::{Action, Event, VideoMeta};
 use crate::{outln, youtube_api};
 
-#[cfg(not(test))]
-use chrono::Local;
-use chrono::{DateTime, Datelike, Days, NaiveDate, TimeDelta, TimeZone, Timelike, Utc, Weekday};
 use colored::Colorize;
+use jiff::{
+    SignedDuration, Timestamp,
+    civil::{Date, DateTime, Weekday},
+    tz::TimeZone,
+};
 
 // ---------------------------------------------------------------------------
 // Local time conversion
 // ---------------------------------------------------------------------------
 
-/// Converts a UTC timestamp to local time for user-facing grouping
-/// (time-of-day, weekday, date).
+/// The zone for user-facing grouping (time-of-day, weekday, date).
 #[cfg(not(test))]
-fn to_local(ts: &DateTime<Utc>) -> DateTime<Local> {
-    DateTime::<Local>::from(*ts)
+fn local_zone() -> TimeZone {
+    TimeZone::system()
 }
 
 /// Keep unit tests deterministic without mutating the process-wide `TZ`
 /// variable, which is unsafe while the test runner has multiple threads.
 #[cfg(test)]
-fn to_local(ts: &DateTime<Utc>) -> DateTime<Utc> {
-    *ts
+fn local_zone() -> TimeZone {
+    TimeZone::UTC
+}
+
+fn to_local(ts: Timestamp) -> DateTime {
+    local_zone().to_datetime(ts)
 }
 
 // ---------------------------------------------------------------------------
@@ -32,71 +37,67 @@ fn to_local(ts: &DateTime<Utc>) -> DateTime<Utc> {
 
 #[derive(Debug, Clone)]
 pub struct DateRange {
-    pub start: Option<DateTime<Utc>>,
-    pub end: Option<DateTime<Utc>>,
+    pub start: Option<Timestamp>,
+    pub end: Option<Timestamp>,
 }
 
 /// Parses a four-digit year. Shorter years are almost always typos, and silently
 /// reporting on the year 26 helps nobody.
-fn parse_year_digits(value: &str) -> Option<i32> {
+fn parse_year_digits(value: &str) -> Option<i16> {
     (value.len() == 4 && value.bytes().all(|b| b.is_ascii_digit()))
         .then(|| value.parse().ok())
         .flatten()
 }
 
 /// Parses a month or day number, padded or not.
-fn parse_date_part(value: &str) -> Option<u32> {
+fn parse_date_part(value: &str) -> Option<i8> {
     (matches!(value.len(), 1 | 2) && value.bytes().all(|b| b.is_ascii_digit()))
         .then(|| value.parse().ok())
         .flatten()
 }
 
 /// `--year` value: YYYY.
-pub fn parse_year(value: &str) -> Result<i32, String> {
+pub fn parse_year(value: &str) -> Result<i16, String> {
     parse_year_digits(value).ok_or_else(|| "expected a four-digit year (YYYY)".to_string())
 }
 
 /// `--month` value: YYYY-MM, where the month may be unpadded.
-pub fn parse_month(value: &str) -> Result<(i32, u32), String> {
+pub fn parse_month(value: &str) -> Result<(i16, i8), String> {
     value
         .split_once('-')
         .and_then(|(year, month)| {
             let year = parse_year_digits(year)?;
             let month = parse_date_part(month)?;
-            NaiveDate::from_ymd_opt(year, month, 1).map(|_| (year, month))
+            Date::new(year, month, 1).ok().map(|_| (year, month))
         })
         .ok_or_else(|| "expected YYYY-MM with a four-digit year and a month from 1 to 12".into())
 }
 
 /// `--from` and `--to` value: YYYY-MM-DD, where month and day may be unpadded.
-pub fn parse_date(value: &str) -> Result<NaiveDate, String> {
+pub fn parse_date(value: &str) -> Result<Date, String> {
     value
         .split_once('-')
         .and_then(|(year, rest)| {
             let (month, day) = rest.split_once('-')?;
-            NaiveDate::from_ymd_opt(
+            Date::new(
                 parse_year_digits(year)?,
                 parse_date_part(month)?,
                 parse_date_part(day)?,
             )
+            .ok()
         })
         .ok_or_else(|| "expected a real date as YYYY-MM-DD with a four-digit year".into())
 }
 
 impl DateRange {
-    fn local_day_start(date: NaiveDate) -> Option<DateTime<Utc>> {
-        #[cfg(test)]
-        {
-            Some(Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0)?))
-        }
-
-        #[cfg(not(test))]
-        {
-            let local = Local
-                .from_local_datetime(&date.and_hms_opt(0, 0, 0)?)
-                .earliest()?;
-            Some(local.with_timezone(&Utc))
-        }
+    /// The first instant of `date` in the local zone. Where a clock change skips
+    /// midnight that is the first time after the gap, and where it repeats
+    /// midnight it is the earlier one. `Timestamp` ends partway through
+    /// 9999-12-30, so later days saturate instead of failing the whole report.
+    fn local_day_start(date: Date) -> Timestamp {
+        local_zone()
+            .to_timestamp(DateTime::from(date))
+            .unwrap_or(Timestamp::MAX)
     }
 
     /// No filtering — all-time.
@@ -109,7 +110,7 @@ impl DateRange {
 
     /// Last N days from now.
     pub fn last_days(n: i64) -> Self {
-        let start = Utc::now() - TimeDelta::days(n);
+        let start = Timestamp::now() - SignedDuration::from_hours(n * 24);
         Self {
             start: Some(start),
             end: None,
@@ -117,44 +118,29 @@ impl DateRange {
     }
 
     /// A specific month: YYYY-MM.
-    pub fn specific_month(year: i32, month: u32) -> Option<Self> {
-        let start_date = NaiveDate::from_ymd_opt(year, month, 1)?;
-        let end_date = if month == 12 {
-            NaiveDate::from_ymd_opt(year + 1, 1, 1)?
-        } else {
-            NaiveDate::from_ymd_opt(year, month + 1, 1)?
-        };
-        Some(Self {
-            start: Some(Self::local_day_start(start_date)?),
-            end: Some(Self::local_day_start(end_date)?),
-        })
+    pub fn specific_month(year: i16, month: i8) -> Option<Self> {
+        let start = Date::new(year, month, 1).ok()?;
+        Some(Self::custom(Some(start), Some(start.last_of_month())))
     }
 
     /// A specific year: YYYY.
-    pub fn specific_year(year: i32) -> Option<Self> {
-        let start = Self::local_day_start(NaiveDate::from_ymd_opt(year, 1, 1)?)?;
-        let end = Self::local_day_start(NaiveDate::from_ymd_opt(year + 1, 1, 1)?)?;
-        Some(Self {
-            start: Some(start),
-            end: Some(end),
-        })
+    pub fn specific_year(year: i16) -> Option<Self> {
+        let start = Date::new(year, 1, 1).ok()?;
+        Some(Self::custom(Some(start), Some(start.last_of_year())))
     }
 
-    /// Custom range with optional start/end.
-    pub fn custom(from: Option<NaiveDate>, to: Option<NaiveDate>) -> Option<Self> {
-        let start = match from {
-            Some(date) => Some(Self::local_day_start(date)?),
-            None => None,
-        };
-        let end = match to {
-            Some(date) => Some(Self::local_day_start(date.checked_add_days(Days::new(1))?)?),
-            None => None,
-        };
-        Some(Self { start, end })
+    /// Custom range with optional start/end. Both dates are inclusive.
+    pub fn custom(from: Option<Date>, to: Option<Date>) -> Self {
+        let start = from.map(Self::local_day_start);
+        let end = to.map(|date| {
+            date.tomorrow()
+                .map_or(Timestamp::MAX, Self::local_day_start)
+        });
+        Self { start, end }
     }
 
     /// Returns true if the timestamp falls within this range.
-    pub fn contains(&self, ts: &DateTime<Utc>) -> bool {
+    pub fn contains(&self, ts: &Timestamp) -> bool {
         if self.start.as_ref().is_some_and(|start| ts < start) {
             return false;
         }
@@ -168,16 +154,16 @@ impl DateRange {
     pub fn label(&self) -> String {
         match (&self.start, &self.end) {
             (None, None) => "All Time".to_string(),
-            (Some(s), None) => format!("Since {}", to_local(s).format("%Y-%m-%d")),
+            (Some(s), None) => format!("Since {}", to_local(*s).date()),
             (None, Some(e)) => format!(
                 "Through {}",
-                to_local(&(*e - TimeDelta::nanoseconds(1))).format("%Y-%m-%d")
+                to_local(*e - SignedDuration::from_nanos(1)).date()
             ),
             (Some(s), Some(e)) => {
                 format!(
                     "{} to {}",
-                    to_local(s).format("%Y-%m-%d"),
-                    to_local(&(*e - TimeDelta::nanoseconds(1))).format("%Y-%m-%d")
+                    to_local(*s).date(),
+                    to_local(*e - SignedDuration::from_nanos(1)).date()
                 )
             }
         }
@@ -407,7 +393,7 @@ pub struct WrappedStats {
     pub time_of_day: Vec<TimeOfDayBucket>,
 
     // Busiest single day
-    pub busiest_day: Option<(NaiveDate, usize)>,
+    pub busiest_day: Option<(Date, usize)>,
 
     // Longest watch streak (consecutive days with at least one watch)
     pub longest_streak: usize,
@@ -448,7 +434,7 @@ pub struct WrappedStats {
     pub watching_age: Option<i32>,
 
     // Discovery day: the day with the most unique channels watched
-    pub discovery_day: Option<(NaiveDate, usize)>,
+    pub discovery_day: Option<(Date, usize)>,
 
     // Category evolution: dominant category per time period
     pub category_evolution: Vec<CategoryPhase>,
@@ -460,7 +446,7 @@ pub struct WrappedStats {
     pub total_throughput: usize,
 
     // Oldest video watched by published_at: (id, title, published_at)
-    pub oldest_video: Option<(String, String, DateTime<Utc>)>,
+    pub oldest_video: Option<(String, String, Timestamp)>,
 
     // Weekend vs weekday: (fun label, weekend ratio 0.0-1.0)
     pub weekend_vs_weekday: Option<(&'static str, f64)>,
@@ -676,7 +662,7 @@ fn most_active_weekday_for(events: &[&Event], action: &Action) -> Option<(Weekda
     let mut counts: HashMap<Weekday, usize> = HashMap::new();
     for e in events {
         if e.action == *action {
-            *counts.entry(to_local(&e.timestamp).weekday()).or_default() += 1;
+            *counts.entry(to_local(e.timestamp).weekday()).or_default() += 1;
         }
     }
     counts.into_iter().max_by_key(|(_, c)| *c)
@@ -706,11 +692,11 @@ fn top_channels_from(
 }
 
 fn monthly_buckets(events: &[&Event], action: &Action) -> Vec<MonthBucket> {
-    let mut counts: std::collections::BTreeMap<(i32, u32), usize> =
+    let mut counts: std::collections::BTreeMap<(i16, i8), usize> =
         std::collections::BTreeMap::new();
     for e in events {
         if e.action == *action {
-            let local = to_local(&e.timestamp);
+            let local = to_local(e.timestamp);
             let key = (local.year(), local.month());
             *counts.entry(key).or_default() += 1;
         }
@@ -732,7 +718,7 @@ fn time_of_day_distribution(events: &[&Event]) -> Vec<TimeOfDayBucket> {
 
     for e in events {
         if matches!(e.action, Action::Watched) {
-            match to_local(&e.timestamp).hour() {
+            match to_local(e.timestamp).hour() {
                 6..12 => morning += 1,
                 12..17 => afternoon += 1,
                 17..22 => evening += 1,
@@ -761,11 +747,11 @@ fn time_of_day_distribution(events: &[&Event]) -> Vec<TimeOfDayBucket> {
     ]
 }
 
-fn busiest_day_for(events: &[&Event], action: &Action) -> Option<(NaiveDate, usize)> {
-    let mut counts: HashMap<NaiveDate, usize> = HashMap::new();
+fn busiest_day_for(events: &[&Event], action: &Action) -> Option<(Date, usize)> {
+    let mut counts: HashMap<Date, usize> = HashMap::new();
     for e in events {
         if e.action == *action {
-            let date = to_local(&e.timestamp).date_naive();
+            let date = to_local(e.timestamp).date();
             *counts.entry(date).or_default() += 1;
         }
     }
@@ -773,10 +759,10 @@ fn busiest_day_for(events: &[&Event], action: &Action) -> Option<(NaiveDate, usi
 }
 
 fn longest_streak(events: &[&Event]) -> usize {
-    let mut watch_dates: Vec<NaiveDate> = events
+    let mut watch_dates: Vec<Date> = events
         .iter()
         .filter(|e| matches!(e.action, Action::Watched))
-        .map(|e| to_local(&e.timestamp).date_naive())
+        .map(|e| to_local(e.timestamp).date())
         .collect();
     watch_dates.sort();
     watch_dates.dedup();
@@ -789,8 +775,7 @@ fn longest_streak(events: &[&Event]) -> usize {
     let mut current_streak = 1usize;
 
     for window in watch_dates.windows(2) {
-        let diff = window[1].signed_duration_since(window[0]).num_days();
-        if diff == 1 {
+        if window[0].tomorrow().ok() == Some(window[1]) {
             current_streak += 1;
             max_streak = max_streak.max(current_streak);
         } else {
@@ -1016,7 +1001,7 @@ fn compute_watching_age(
         .iter()
         .filter_map(|id| metadata.get(*id))
         .filter(|m| !m.unavailable)
-        .map(|m| m.published_at.year())
+        .map(|m| i32::from(TimeZone::UTC.to_datetime(m.published_at).year()))
         .collect();
 
     if years.is_empty() {
@@ -1031,12 +1016,12 @@ fn compute_watching_age(
 fn compute_discovery_day(
     events: &[&Event],
     metadata: &HashMap<String, VideoMeta>,
-) -> Option<(NaiveDate, usize)> {
-    let mut day_channels: HashMap<NaiveDate, std::collections::HashSet<String>> = HashMap::new();
+) -> Option<(Date, usize)> {
+    let mut day_channels: HashMap<Date, std::collections::HashSet<String>> = HashMap::new();
 
     for e in events {
         if matches!(e.action, Action::Watched) {
-            let date = to_local(&e.timestamp).date_naive();
+            let date = to_local(e.timestamp).date();
             if let Some(m) = metadata
                 .get(&e.video_id)
                 .filter(|m| !m.unavailable && !m.channel.is_empty())
@@ -1076,9 +1061,9 @@ fn compute_category_evolution(
     let first_ts = range
         .start
         .unwrap_or(watch_events.first().unwrap().timestamp);
-    let now = Utc::now();
+    let now = Timestamp::now();
     let last_ts = range.end.map_or(now, |end| end.min(now));
-    let span_days = (last_ts - first_ts).num_days();
+    let span_days = last_ts.duration_since(first_ts).as_hours() / 24;
 
     // Choose period size: quarters if >= 120 days, halves if >= 60, else skip
     let (period_count, period_labels): (usize, Vec<&str>) = if span_days >= 270 {
@@ -1089,7 +1074,7 @@ fn compute_category_evolution(
         return vec![];
     };
 
-    let period_duration = (last_ts - first_ts) / period_count as i32;
+    let period_duration = last_ts.duration_since(first_ts) / period_count as i32;
 
     let mut phases = Vec::new();
 
@@ -1177,7 +1162,7 @@ fn compute_total_throughput(events: &[&Event]) -> usize {
 fn compute_oldest_video(
     watched_ids: &[&str],
     metadata: &HashMap<String, VideoMeta>,
-) -> Option<(String, String, DateTime<Utc>)> {
+) -> Option<(String, String, Timestamp)> {
     watched_ids
         .iter()
         .filter_map(|id| metadata.get(*id))
@@ -1193,8 +1178,8 @@ fn compute_weekend_weekday(events: &[&Event]) -> Option<(&'static str, f64)> {
 
     for e in events {
         if matches!(e.action, Action::Watched) {
-            match to_local(&e.timestamp).weekday() {
-                Weekday::Sat | Weekday::Sun => weekend += 1,
+            match to_local(e.timestamp).weekday() {
+                Weekday::Saturday | Weekday::Sunday => weekend += 1,
                 _ => weekday += 1,
             }
         }
@@ -1231,9 +1216,9 @@ fn compute_watches_per_week(events: &[&Event], range: &DateRange) -> Option<f64>
     let first = range
         .start
         .unwrap_or(watch_events.first().unwrap().timestamp);
-    let now = Utc::now();
+    let now = Timestamp::now();
     let last = range.end.map_or(now, |end| end.min(now));
-    let span_days = (last - first).num_days().max(1) as f64;
+    let span_days = (last.duration_since(first).as_hours() / 24).max(1) as f64;
     let weeks = span_days / 7.0;
 
     Some(watch_events.len() as f64 / weeks)
@@ -1274,7 +1259,10 @@ pub fn print_basic(stats: &BasicStats, range: &DateRange, has_metadata_available
     }
 
     if let Some((day, count)) = &stats.most_active_weekday {
-        outln!("Most Active Day:   {day} ({count} videos added)");
+        outln!(
+            "Most Active Day:   {} ({count} videos added)",
+            weekday_name(*day)
+        );
     }
 
     // Queue profile
@@ -1382,13 +1370,13 @@ pub fn print_wrapped(stats: &WrappedStats, range: &DateRange, has_metadata_avail
         );
     }
     if let Some((day, count)) = &stats.busiest_day {
-        outln!(
-            "Busiest Day:           {} ({count} viewing sessions)",
-            day.format("%Y-%m-%d")
-        );
+        outln!("Busiest Day:           {} ({count} viewing sessions)", day);
     }
     if let Some((day, count)) = &stats.basic.most_active_weekday {
-        outln!("Most Active Weekday:   {day} ({count} videos added)");
+        outln!(
+            "Most Active Weekday:   {} ({count} videos added)",
+            weekday_name(*day)
+        );
     }
 
     // --- Fun Wrapped Insights (Your Year in Review) ---
@@ -1447,7 +1435,7 @@ pub fn print_wrapped(stats: &WrappedStats, range: &DateRange, has_metadata_avail
             let channels_label = if *count == 1 { "channel" } else { "channels" };
             outln!(
                 "Discovery Day:         {} — you explored {} different {channels_label}",
-                day.format("%Y-%m-%d"),
+                day,
                 count
             );
         }
@@ -1457,7 +1445,7 @@ pub fn print_wrapped(stats: &WrappedStats, range: &DateRange, has_metadata_avail
             outln!(
                 "Oldest Video Opened:   {} (published {})",
                 truncate(display, 35),
-                published_at.format("%Y-%m-%d")
+                published_at.strftime("%Y-%m-%d")
             );
         }
 
@@ -1630,6 +1618,18 @@ pub fn print_wrapped(stats: &WrappedStats, range: &DateRange, has_metadata_avail
 // Formatting helpers
 // ---------------------------------------------------------------------------
 
+fn weekday_name(day: Weekday) -> &'static str {
+    match day {
+        Weekday::Monday => "Mon",
+        Weekday::Tuesday => "Tue",
+        Weekday::Wednesday => "Wed",
+        Weekday::Thursday => "Thu",
+        Weekday::Friday => "Fri",
+        Weekday::Saturday => "Sat",
+        Weekday::Sunday => "Sun",
+    }
+}
+
 fn format_percent(ratio: f64) -> String {
     format!("{:.0}%", ratio * 100.0)
 }
@@ -1762,16 +1762,20 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::civil::{date, datetime};
+
+    fn utc(year: i16, month: i8, day: i8, hour: i8, minute: i8, second: i8) -> Timestamp {
+        TimeZone::UTC
+            .to_timestamp(datetime(year, month, day, hour, minute, second, 0))
+            .unwrap()
+    }
 
     #[test]
     fn stats_dates_need_four_digit_years_but_allow_unpadded_parts() {
         assert_eq!(parse_year("2026"), Ok(2026));
         assert_eq!(parse_month("2026-01"), Ok((2026, 1)));
         assert_eq!(parse_month("2026-1"), Ok((2026, 1)));
-        assert_eq!(
-            parse_date("2026-1-5"),
-            NaiveDate::from_ymd_opt(2026, 1, 5).ok_or(String::new())
-        );
+        assert_eq!(parse_date("2026-1-5"), Ok(date(2026, 1, 5)));
         for year in ["", "26", "0", "20266", "-200", "+202", "abcd"] {
             assert!(parse_year(year).is_err(), "{year}");
         }
@@ -1793,17 +1797,10 @@ mod tests {
         }
     }
 
-    use chrono::TimeZone;
-
     // `to_local` and `local_day_start` use UTC under cfg(test).
     fn init_test_tz() {}
 
-    fn make_event(
-        action: Action,
-        video_id: &str,
-        ts: DateTime<Utc>,
-        queue_secs: Option<i64>,
-    ) -> Event {
+    fn make_event(action: Action, video_id: &str, ts: Timestamp, queue_secs: Option<i64>) -> Event {
         init_test_tz();
         Event {
             timestamp: ts,
@@ -1827,10 +1824,10 @@ mod tests {
             channel_id: format!("UC_{channel}"),
             duration: String::new(),
             duration_seconds: duration_secs,
-            published_at: Utc::now(),
+            published_at: Timestamp::now(),
             category_id: category_id.to_string(),
             tags: tags.into_iter().map(String::from).collect(),
-            fetched_at: Utc::now(),
+            fetched_at: Timestamp::now(),
             unavailable: false,
         }
     }
@@ -1841,7 +1838,7 @@ mod tests {
         category_id: &str,
         duration_secs: u64,
         tags: Vec<&str>,
-        published_at: DateTime<Utc>,
+        published_at: Timestamp,
     ) -> VideoMeta {
         VideoMeta {
             id: id.to_string(),
@@ -1853,7 +1850,7 @@ mod tests {
             published_at,
             category_id: category_id.to_string(),
             tags: tags.into_iter().map(String::from).collect(),
-            fetched_at: Utc::now(),
+            fetched_at: Timestamp::now(),
             unavailable: false,
         }
     }
@@ -1863,15 +1860,15 @@ mod tests {
     #[test]
     fn date_range_all_time_contains_everything() {
         let range = DateRange::all_time();
-        let ts = Utc::now();
+        let ts = Timestamp::now();
         assert!(range.contains(&ts));
     }
 
     #[test]
     fn date_range_last_days_excludes_old() {
         let range = DateRange::last_days(7);
-        let old = Utc::now() - TimeDelta::days(10);
-        let recent = Utc::now() - TimeDelta::days(3);
+        let old = Timestamp::now() - SignedDuration::from_hours(240);
+        let recent = Timestamp::now() - SignedDuration::from_hours(72);
         assert!(!range.contains(&old));
         assert!(range.contains(&recent));
     }
@@ -1880,9 +1877,9 @@ mod tests {
     fn date_range_specific_month() {
         init_test_tz();
         let range = DateRange::specific_month(2025, 6).unwrap();
-        let inside = Utc.with_ymd_and_hms(2025, 6, 15, 12, 0, 0).unwrap();
-        let before = Utc.with_ymd_and_hms(2025, 5, 31, 23, 59, 59).unwrap();
-        let after = Utc.with_ymd_and_hms(2025, 7, 1, 0, 0, 0).unwrap();
+        let inside = utc(2025, 6, 15, 12, 0, 0);
+        let before = utc(2025, 5, 31, 23, 59, 59);
+        let after = utc(2025, 7, 1, 0, 0, 0);
         assert!(range.contains(&inside));
         assert!(!range.contains(&before));
         assert!(!range.contains(&after));
@@ -1892,8 +1889,8 @@ mod tests {
     fn date_range_specific_month_december() {
         init_test_tz();
         let range = DateRange::specific_month(2025, 12).unwrap();
-        let inside = Utc.with_ymd_and_hms(2025, 12, 25, 0, 0, 0).unwrap();
-        let after = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let inside = utc(2025, 12, 25, 0, 0, 0);
+        let after = utc(2026, 1, 1, 0, 0, 0);
         assert!(range.contains(&inside));
         assert!(!range.contains(&after));
     }
@@ -1902,9 +1899,9 @@ mod tests {
     fn date_range_specific_year() {
         init_test_tz();
         let range = DateRange::specific_year(2025).unwrap();
-        let inside = Utc.with_ymd_and_hms(2025, 6, 15, 0, 0, 0).unwrap();
-        let before = Utc.with_ymd_and_hms(2024, 12, 31, 23, 59, 59).unwrap();
-        let after = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let inside = utc(2025, 6, 15, 0, 0, 0);
+        let before = utc(2024, 12, 31, 23, 59, 59);
+        let after = utc(2026, 1, 1, 0, 0, 0);
         assert!(range.contains(&inside));
         assert!(!range.contains(&before));
         assert!(!range.contains(&after));
@@ -1913,10 +1910,10 @@ mod tests {
     #[test]
     fn date_range_custom_from_only() {
         init_test_tz();
-        let from = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
-        let range = DateRange::custom(Some(from), None).unwrap();
-        let inside = Utc.with_ymd_and_hms(2025, 6, 1, 0, 0, 0).unwrap();
-        let before = Utc.with_ymd_and_hms(2024, 12, 31, 0, 0, 0).unwrap();
+        let from = date(2025, 1, 1);
+        let range = DateRange::custom(Some(from), None);
+        let inside = utc(2025, 6, 1, 0, 0, 0);
+        let before = utc(2024, 12, 31, 0, 0, 0);
         assert!(range.contains(&inside));
         assert!(!range.contains(&before));
     }
@@ -1924,10 +1921,10 @@ mod tests {
     #[test]
     fn date_range_custom_to_includes_entire_day() {
         init_test_tz();
-        let to = NaiveDate::from_ymd_opt(2025, 12, 31).unwrap();
-        let range = DateRange::custom(None, Some(to)).unwrap();
-        let last_second = Utc.with_ymd_and_hms(2025, 12, 31, 23, 59, 59).unwrap();
-        let next_day = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let to = date(2025, 12, 31);
+        let range = DateRange::custom(None, Some(to));
+        let last_second = utc(2025, 12, 31, 23, 59, 59);
+        let next_day = utc(2026, 1, 1, 0, 0, 0);
         assert!(range.contains(&last_second));
         assert!(!range.contains(&next_day));
     }
@@ -1949,8 +1946,8 @@ mod tests {
     #[test]
     fn filter_events_all_time_returns_all() {
         let events = vec![
-            make_event(Action::Queued, "a", Utc::now(), None),
-            make_event(Action::Watched, "a", Utc::now(), Some(100)),
+            make_event(Action::Queued, "a", Timestamp::now(), None),
+            make_event(Action::Watched, "a", Timestamp::now(), Some(100)),
         ];
         let range = DateRange::all_time();
         let filtered = filter_events(&events, &range);
@@ -1959,8 +1956,8 @@ mod tests {
 
     #[test]
     fn filter_events_by_range() {
-        let old = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
-        let recent = Utc.with_ymd_and_hms(2025, 6, 15, 0, 0, 0).unwrap();
+        let old = utc(2024, 1, 1, 0, 0, 0);
+        let recent = utc(2025, 6, 15, 0, 0, 0);
         let events = vec![
             make_event(Action::Queued, "a", old, None),
             make_event(Action::Watched, "b", recent, Some(100)),
@@ -1973,8 +1970,8 @@ mod tests {
 
     #[test]
     fn first_lifetime_watch_excludes_a_reopen_inside_the_range() {
-        let old = Utc.with_ymd_and_hms(2024, 12, 31, 23, 0, 0).unwrap();
-        let recent = Utc.with_ymd_and_hms(2025, 1, 2, 0, 0, 0).unwrap();
+        let old = utc(2024, 12, 31, 23, 0, 0);
+        let recent = utc(2025, 1, 2, 0, 0, 0);
         let events = [
             make_event(Action::Watched, "podcast", old, Some(100)),
             make_event(Action::Queued, "podcast", recent, None),
@@ -1997,8 +1994,8 @@ mod tests {
 
     #[test]
     fn basic_stats_classifies_readd_when_first_add_precedes_range() {
-        let old = Utc.with_ymd_and_hms(2024, 12, 31, 23, 0, 0).unwrap();
-        let recent = Utc.with_ymd_and_hms(2025, 1, 2, 0, 0, 0).unwrap();
+        let old = utc(2024, 12, 31, 23, 0, 0);
+        let recent = utc(2025, 1, 2, 0, 0, 0);
         let events = [
             make_event(Action::Queued, "podcast", old, None),
             make_event(Action::Queued, "podcast", recent, None),
@@ -2019,10 +2016,10 @@ mod tests {
     #[test]
     fn basic_stats_counts() {
         let events = [
-            make_event(Action::Queued, "a", Utc::now(), None),
-            make_event(Action::Queued, "b", Utc::now(), None),
-            make_event(Action::Watched, "a", Utc::now(), Some(3600)),
-            make_event(Action::Skipped, "b", Utc::now(), None),
+            make_event(Action::Queued, "a", Timestamp::now(), None),
+            make_event(Action::Queued, "b", Timestamp::now(), None),
+            make_event(Action::Watched, "a", Timestamp::now(), Some(3600)),
+            make_event(Action::Skipped, "b", Timestamp::now(), None),
         ];
         let refs: Vec<&Event> = events.iter().collect();
         let queue_ids: Vec<String> = vec!["x".to_string(), "y".to_string()];
@@ -2040,9 +2037,9 @@ mod tests {
     #[test]
     fn basic_stats_avg_queue_time() {
         let events = [
-            make_event(Action::Watched, "a", Utc::now(), Some(100)),
-            make_event(Action::Watched, "b", Utc::now(), Some(200)),
-            make_event(Action::Watched, "c", Utc::now(), Some(-1)),
+            make_event(Action::Watched, "a", Timestamp::now(), Some(100)),
+            make_event(Action::Watched, "b", Timestamp::now(), Some(200)),
+            make_event(Action::Watched, "c", Timestamp::now(), Some(-1)),
         ];
         let refs: Vec<&Event> = events.iter().collect();
         let stats = compute_basic(&refs, &[], &HashMap::new());
@@ -2080,9 +2077,9 @@ mod tests {
         );
 
         let events = [
-            make_event(Action::Watched, "a", Utc::now(), Some(100)),
-            make_event(Action::Watched, "b", Utc::now(), Some(200)),
-            make_event(Action::Watched, "c", Utc::now(), Some(50)),
+            make_event(Action::Watched, "a", Timestamp::now(), Some(100)),
+            make_event(Action::Watched, "b", Timestamp::now(), Some(200)),
+            make_event(Action::Watched, "c", Timestamp::now(), Some(50)),
         ];
         let refs: Vec<&Event> = events.iter().collect();
         let stats = compute_basic(&refs, &[], &metadata);
@@ -2129,8 +2126,8 @@ mod tests {
         );
 
         let events = [
-            make_event(Action::Watched, "a", Utc::now(), Some(100)),
-            make_event(Action::Watched, "a", Utc::now(), Some(200)),
+            make_event(Action::Watched, "a", Timestamp::now(), Some(100)),
+            make_event(Action::Watched, "a", Timestamp::now(), Some(200)),
         ];
         let refs: Vec<&Event> = events.iter().collect();
         let stats = compute_basic(&refs, &[], &metadata);
@@ -2146,9 +2143,9 @@ mod tests {
     #[test]
     fn unique_ids_deduplicates() {
         let events = [
-            make_event(Action::Watched, "a", Utc::now(), Some(0)),
-            make_event(Action::Watched, "b", Utc::now(), Some(0)),
-            make_event(Action::Watched, "a", Utc::now(), Some(0)),
+            make_event(Action::Watched, "a", Timestamp::now(), Some(0)),
+            make_event(Action::Watched, "b", Timestamp::now(), Some(0)),
+            make_event(Action::Watched, "a", Timestamp::now(), Some(0)),
         ];
         let refs: Vec<&Event> = events.iter().collect();
         let ids = unique_ids_for_action(&refs, &Action::Watched);
@@ -2160,31 +2157,11 @@ mod tests {
     #[test]
     fn streak_consecutive_days() {
         let events = [
-            make_event(
-                Action::Watched,
-                "a",
-                Utc.with_ymd_and_hms(2025, 1, 1, 10, 0, 0).unwrap(),
-                Some(0),
-            ),
-            make_event(
-                Action::Watched,
-                "b",
-                Utc.with_ymd_and_hms(2025, 1, 2, 10, 0, 0).unwrap(),
-                Some(0),
-            ),
-            make_event(
-                Action::Watched,
-                "c",
-                Utc.with_ymd_and_hms(2025, 1, 3, 10, 0, 0).unwrap(),
-                Some(0),
-            ),
+            make_event(Action::Watched, "a", utc(2025, 1, 1, 10, 0, 0), Some(0)),
+            make_event(Action::Watched, "b", utc(2025, 1, 2, 10, 0, 0), Some(0)),
+            make_event(Action::Watched, "c", utc(2025, 1, 3, 10, 0, 0), Some(0)),
             // gap
-            make_event(
-                Action::Watched,
-                "d",
-                Utc.with_ymd_and_hms(2025, 1, 5, 10, 0, 0).unwrap(),
-                Some(0),
-            ),
+            make_event(Action::Watched, "d", utc(2025, 1, 5, 10, 0, 0), Some(0)),
         ];
         let refs: Vec<&Event> = events.iter().collect();
         assert_eq!(longest_streak(&refs), 3);
@@ -2192,21 +2169,21 @@ mod tests {
 
     #[test]
     fn streak_no_watches() {
-        let events = [make_event(Action::Queued, "a", Utc::now(), None)];
+        let events = [make_event(Action::Queued, "a", Timestamp::now(), None)];
         let refs: Vec<&Event> = events.iter().collect();
         assert_eq!(longest_streak(&refs), 0);
     }
 
     #[test]
     fn streak_single_day() {
-        let events = [make_event(Action::Watched, "a", Utc::now(), Some(0))];
+        let events = [make_event(Action::Watched, "a", Timestamp::now(), Some(0))];
         let refs: Vec<&Event> = events.iter().collect();
         assert_eq!(longest_streak(&refs), 1);
     }
 
     #[test]
     fn streak_multiple_watches_same_day() {
-        let day = Utc.with_ymd_and_hms(2025, 1, 1, 10, 0, 0).unwrap();
+        let day = utc(2025, 1, 1, 10, 0, 0);
         let events = [
             make_event(Action::Watched, "a", day, Some(0)),
             make_event(Action::Watched, "b", day, Some(0)),
@@ -2221,36 +2198,11 @@ mod tests {
     #[test]
     fn time_of_day_buckets() {
         let events = [
-            make_event(
-                Action::Watched,
-                "a",
-                Utc.with_ymd_and_hms(2025, 1, 1, 8, 0, 0).unwrap(),
-                Some(0),
-            ), // morning
-            make_event(
-                Action::Watched,
-                "b",
-                Utc.with_ymd_and_hms(2025, 1, 1, 14, 0, 0).unwrap(),
-                Some(0),
-            ), // afternoon
-            make_event(
-                Action::Watched,
-                "c",
-                Utc.with_ymd_and_hms(2025, 1, 1, 19, 0, 0).unwrap(),
-                Some(0),
-            ), // evening
-            make_event(
-                Action::Watched,
-                "d",
-                Utc.with_ymd_and_hms(2025, 1, 1, 23, 0, 0).unwrap(),
-                Some(0),
-            ), // night
-            make_event(
-                Action::Watched,
-                "e",
-                Utc.with_ymd_and_hms(2025, 1, 1, 3, 0, 0).unwrap(),
-                Some(0),
-            ), // night
+            make_event(Action::Watched, "a", utc(2025, 1, 1, 8, 0, 0), Some(0)), // morning
+            make_event(Action::Watched, "b", utc(2025, 1, 1, 14, 0, 0), Some(0)), // afternoon
+            make_event(Action::Watched, "c", utc(2025, 1, 1, 19, 0, 0), Some(0)), // evening
+            make_event(Action::Watched, "d", utc(2025, 1, 1, 23, 0, 0), Some(0)), // night
+            make_event(Action::Watched, "e", utc(2025, 1, 1, 3, 0, 0), Some(0)), // night
         ];
         let refs: Vec<&Event> = events.iter().collect();
         let tod = time_of_day_distribution(&refs);
@@ -2382,24 +2334,9 @@ mod tests {
     #[test]
     fn monthly_buckets_groups_correctly() {
         let events = [
-            make_event(
-                Action::Queued,
-                "a",
-                Utc.with_ymd_and_hms(2025, 1, 5, 0, 0, 0).unwrap(),
-                None,
-            ),
-            make_event(
-                Action::Queued,
-                "b",
-                Utc.with_ymd_and_hms(2025, 1, 15, 0, 0, 0).unwrap(),
-                None,
-            ),
-            make_event(
-                Action::Queued,
-                "c",
-                Utc.with_ymd_and_hms(2025, 2, 1, 0, 0, 0).unwrap(),
-                None,
-            ),
+            make_event(Action::Queued, "a", utc(2025, 1, 5, 0, 0, 0), None),
+            make_event(Action::Queued, "b", utc(2025, 1, 15, 0, 0, 0), None),
+            make_event(Action::Queued, "c", utc(2025, 2, 1, 0, 0, 0), None),
         ];
         let refs: Vec<&Event> = events.iter().collect();
         let buckets = monthly_buckets(&refs, &Action::Queued);
@@ -2443,25 +2380,11 @@ mod tests {
         let mut metadata = HashMap::new();
         metadata.insert(
             "a".to_string(),
-            make_meta_with_date(
-                "a",
-                "Ch",
-                "10",
-                100,
-                vec![],
-                Utc.with_ymd_and_hms(2020, 6, 1, 0, 0, 0).unwrap(),
-            ),
+            make_meta_with_date("a", "Ch", "10", 100, vec![], utc(2020, 6, 1, 0, 0, 0)),
         );
         metadata.insert(
             "b".to_string(),
-            make_meta_with_date(
-                "b",
-                "Ch",
-                "10",
-                100,
-                vec![],
-                Utc.with_ymd_and_hms(2022, 6, 1, 0, 0, 0).unwrap(),
-            ),
+            make_meta_with_date("b", "Ch", "10", 100, vec![], utc(2022, 6, 1, 0, 0, 0)),
         );
 
         let ids = vec!["a", "b"];
@@ -2479,10 +2402,10 @@ mod tests {
 
     #[test]
     fn discovery_day_finds_most_diverse_day() {
-        let day1 = Utc.with_ymd_and_hms(2025, 3, 14, 10, 0, 0).unwrap();
-        let day1b = Utc.with_ymd_and_hms(2025, 3, 14, 14, 0, 0).unwrap();
-        let day1c = Utc.with_ymd_and_hms(2025, 3, 14, 18, 0, 0).unwrap();
-        let day2 = Utc.with_ymd_and_hms(2025, 3, 15, 10, 0, 0).unwrap();
+        let day1 = utc(2025, 3, 14, 10, 0, 0);
+        let day1b = utc(2025, 3, 14, 14, 0, 0);
+        let day1c = utc(2025, 3, 14, 18, 0, 0);
+        let day2 = utc(2025, 3, 15, 10, 0, 0);
 
         let events = [
             make_event(Action::Watched, "a", day1, Some(0)),
@@ -2500,14 +2423,14 @@ mod tests {
         let refs: Vec<&Event> = events.iter().collect();
         let result = compute_discovery_day(&refs, &metadata);
         assert!(result.is_some());
-        let (date, count) = result.unwrap();
-        assert_eq!(date, NaiveDate::from_ymd_opt(2025, 3, 14).unwrap());
+        let (busiest, count) = result.unwrap();
+        assert_eq!(busiest, date(2025, 3, 14));
         assert_eq!(count, 3);
     }
 
     #[test]
     fn discovery_day_none_when_single_channel_per_day() {
-        let day1 = Utc.with_ymd_and_hms(2025, 3, 14, 10, 0, 0).unwrap();
+        let day1 = utc(2025, 3, 14, 10, 0, 0);
 
         let events = [make_event(Action::Watched, "a", day1, Some(0))];
 
@@ -2524,8 +2447,8 @@ mod tests {
     #[test]
     fn queue_patience_impulsive() {
         let events = [
-            make_event(Action::Watched, "a", Utc::now(), Some(300)), // 5 min
-            make_event(Action::Watched, "b", Utc::now(), Some(600)), // 10 min
+            make_event(Action::Watched, "a", Timestamp::now(), Some(300)), // 5 min
+            make_event(Action::Watched, "b", Timestamp::now(), Some(600)), // 10 min
         ];
         let refs: Vec<&Event> = events.iter().collect();
         let result = compute_queue_patience(&refs);
@@ -2537,8 +2460,8 @@ mod tests {
     #[test]
     fn queue_patience_thoughtful() {
         let events = [
-            make_event(Action::Watched, "a", Utc::now(), Some(7200)), // 2h
-            make_event(Action::Watched, "b", Utc::now(), Some(14400)), // 4h
+            make_event(Action::Watched, "a", Timestamp::now(), Some(7200)), // 2h
+            make_event(Action::Watched, "b", Timestamp::now(), Some(14400)), // 4h
         ];
         let refs: Vec<&Event> = events.iter().collect();
         let result = compute_queue_patience(&refs);
@@ -2549,8 +2472,8 @@ mod tests {
     #[test]
     fn queue_patience_fermenter() {
         let events = [
-            make_event(Action::Watched, "a", Utc::now(), Some(172800)), // 2 days
-            make_event(Action::Watched, "b", Utc::now(), Some(259200)), // 3 days
+            make_event(Action::Watched, "a", Timestamp::now(), Some(172800)), // 2 days
+            make_event(Action::Watched, "b", Timestamp::now(), Some(259200)), // 3 days
         ];
         let refs: Vec<&Event> = events.iter().collect();
         let result = compute_queue_patience(&refs);
@@ -2561,8 +2484,8 @@ mod tests {
     #[test]
     fn queue_patience_aged() {
         let events = [
-            make_event(Action::Watched, "a", Utc::now(), Some(700000)), // > 1 week
-            make_event(Action::Watched, "b", Utc::now(), Some(800000)),
+            make_event(Action::Watched, "a", Timestamp::now(), Some(700000)), // > 1 week
+            make_event(Action::Watched, "b", Timestamp::now(), Some(800000)),
         ];
         let refs: Vec<&Event> = events.iter().collect();
         let result = compute_queue_patience(&refs);
@@ -2572,7 +2495,7 @@ mod tests {
 
     #[test]
     fn queue_patience_none_when_no_watches() {
-        let events = [make_event(Action::Queued, "a", Utc::now(), None)];
+        let events = [make_event(Action::Queued, "a", Timestamp::now(), None)];
         let refs: Vec<&Event> = events.iter().collect();
         let result = compute_queue_patience(&refs);
         assert!(result.is_none());
@@ -2583,11 +2506,11 @@ mod tests {
     #[test]
     fn total_throughput_counts_unique_ids() {
         let events = [
-            make_event(Action::Queued, "a", Utc::now(), None),
-            make_event(Action::Queued, "b", Utc::now(), None),
-            make_event(Action::Watched, "a", Utc::now(), Some(0)),
-            make_event(Action::Queued, "c", Utc::now(), None),
-            make_event(Action::Skipped, "c", Utc::now(), None),
+            make_event(Action::Queued, "a", Timestamp::now(), None),
+            make_event(Action::Queued, "b", Timestamp::now(), None),
+            make_event(Action::Watched, "a", Timestamp::now(), Some(0)),
+            make_event(Action::Queued, "c", Timestamp::now(), None),
+            make_event(Action::Skipped, "c", Timestamp::now(), None),
         ];
         let refs: Vec<&Event> = events.iter().collect();
         assert_eq!(compute_total_throughput(&refs), 3); // a, b, c
@@ -2606,36 +2529,15 @@ mod tests {
         let mut metadata = HashMap::new();
         metadata.insert(
             "a".to_string(),
-            make_meta_with_date(
-                "a",
-                "Ch",
-                "10",
-                100,
-                vec![],
-                Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap(),
-            ),
+            make_meta_with_date("a", "Ch", "10", 100, vec![], utc(2020, 1, 1, 0, 0, 0)),
         );
         metadata.insert(
             "b".to_string(),
-            make_meta_with_date(
-                "b",
-                "Ch",
-                "10",
-                100,
-                vec![],
-                Utc.with_ymd_and_hms(2015, 6, 15, 0, 0, 0).unwrap(),
-            ),
+            make_meta_with_date("b", "Ch", "10", 100, vec![], utc(2015, 6, 15, 0, 0, 0)),
         );
         metadata.insert(
             "c".to_string(),
-            make_meta_with_date(
-                "c",
-                "Ch",
-                "10",
-                100,
-                vec![],
-                Utc.with_ymd_and_hms(2023, 3, 1, 0, 0, 0).unwrap(),
-            ),
+            make_meta_with_date("c", "Ch", "10", 100, vec![], utc(2023, 3, 1, 0, 0, 0)),
         );
 
         let ids = vec!["a", "b", "c"];
@@ -2643,7 +2545,7 @@ mod tests {
         assert!(result.is_some());
         let (id, _, published_at) = result.unwrap();
         assert_eq!(id, "b");
-        assert_eq!(published_at.year(), 2015);
+        assert_eq!(published_at.strftime("%Y").to_string(), "2015");
     }
 
     #[test]
@@ -2657,9 +2559,9 @@ mod tests {
     #[test]
     fn weekend_warrior() {
         // All watches on weekends (Sat = 2025-01-04, Sun = 2025-01-05)
-        let sat = Utc.with_ymd_and_hms(2025, 1, 4, 10, 0, 0).unwrap();
-        let sun = Utc.with_ymd_and_hms(2025, 1, 5, 10, 0, 0).unwrap();
-        let mon = Utc.with_ymd_and_hms(2025, 1, 6, 10, 0, 0).unwrap();
+        let sat = utc(2025, 1, 4, 10, 0, 0);
+        let sun = utc(2025, 1, 5, 10, 0, 0);
+        let mon = utc(2025, 1, 6, 10, 0, 0);
 
         let events = [
             make_event(Action::Watched, "a", sat, Some(0)),
@@ -2678,9 +2580,9 @@ mod tests {
     #[test]
     fn weekday_grinder() {
         // All watches on weekdays
-        let mon = Utc.with_ymd_and_hms(2025, 1, 6, 10, 0, 0).unwrap();
-        let tue = Utc.with_ymd_and_hms(2025, 1, 7, 10, 0, 0).unwrap();
-        let wed = Utc.with_ymd_and_hms(2025, 1, 8, 10, 0, 0).unwrap();
+        let mon = utc(2025, 1, 6, 10, 0, 0);
+        let tue = utc(2025, 1, 7, 10, 0, 0);
+        let wed = utc(2025, 1, 8, 10, 0, 0);
 
         let events = [
             make_event(Action::Watched, "a", mon, Some(0)),
@@ -2696,7 +2598,7 @@ mod tests {
 
     #[test]
     fn weekend_weekday_none_when_no_watches() {
-        let events = [make_event(Action::Queued, "a", Utc::now(), None)];
+        let events = [make_event(Action::Queued, "a", Timestamp::now(), None)];
         let refs: Vec<&Event> = events.iter().collect();
         let result = compute_weekend_weekday(&refs);
         assert!(result.is_none());
@@ -2718,30 +2620,10 @@ mod tests {
 
         // Watches span a full year, first half Music, second half Gaming
         let events = [
-            make_event(
-                Action::Watched,
-                "a",
-                Utc.with_ymd_and_hms(2025, 2, 1, 10, 0, 0).unwrap(),
-                Some(0),
-            ),
-            make_event(
-                Action::Watched,
-                "b",
-                Utc.with_ymd_and_hms(2025, 3, 1, 10, 0, 0).unwrap(),
-                Some(0),
-            ),
-            make_event(
-                Action::Watched,
-                "c",
-                Utc.with_ymd_and_hms(2025, 9, 1, 10, 0, 0).unwrap(),
-                Some(0),
-            ),
-            make_event(
-                Action::Watched,
-                "d",
-                Utc.with_ymd_and_hms(2025, 10, 1, 10, 0, 0).unwrap(),
-                Some(0),
-            ),
+            make_event(Action::Watched, "a", utc(2025, 2, 1, 10, 0, 0), Some(0)),
+            make_event(Action::Watched, "b", utc(2025, 3, 1, 10, 0, 0), Some(0)),
+            make_event(Action::Watched, "c", utc(2025, 9, 1, 10, 0, 0), Some(0)),
+            make_event(Action::Watched, "d", utc(2025, 10, 1, 10, 0, 0), Some(0)),
         ];
 
         let refs: Vec<&Event> = events.iter().collect();
@@ -2759,18 +2641,8 @@ mod tests {
     #[test]
     fn category_evolution_empty_when_span_too_short() {
         let events = [
-            make_event(
-                Action::Watched,
-                "a",
-                Utc.with_ymd_and_hms(2025, 1, 1, 10, 0, 0).unwrap(),
-                Some(0),
-            ),
-            make_event(
-                Action::Watched,
-                "b",
-                Utc.with_ymd_and_hms(2025, 1, 5, 10, 0, 0).unwrap(),
-                Some(0),
-            ),
+            make_event(Action::Watched, "a", utc(2025, 1, 1, 10, 0, 0), Some(0)),
+            make_event(Action::Watched, "b", utc(2025, 1, 5, 10, 0, 0), Some(0)),
         ];
 
         let refs: Vec<&Event> = events.iter().collect();
@@ -2792,30 +2664,10 @@ mod tests {
         categories.insert("10".to_string(), "Music".to_string());
 
         let events = [
-            make_event(
-                Action::Watched,
-                "a",
-                Utc.with_ymd_and_hms(2025, 2, 1, 10, 0, 0).unwrap(),
-                Some(0),
-            ),
-            make_event(
-                Action::Watched,
-                "b",
-                Utc.with_ymd_and_hms(2025, 5, 1, 10, 0, 0).unwrap(),
-                Some(0),
-            ),
-            make_event(
-                Action::Watched,
-                "c",
-                Utc.with_ymd_and_hms(2025, 8, 1, 10, 0, 0).unwrap(),
-                Some(0),
-            ),
-            make_event(
-                Action::Watched,
-                "d",
-                Utc.with_ymd_and_hms(2025, 11, 1, 10, 0, 0).unwrap(),
-                Some(0),
-            ),
+            make_event(Action::Watched, "a", utc(2025, 2, 1, 10, 0, 0), Some(0)),
+            make_event(Action::Watched, "b", utc(2025, 5, 1, 10, 0, 0), Some(0)),
+            make_event(Action::Watched, "c", utc(2025, 8, 1, 10, 0, 0), Some(0)),
+            make_event(Action::Watched, "d", utc(2025, 11, 1, 10, 0, 0), Some(0)),
         ];
 
         let refs: Vec<&Event> = events.iter().collect();

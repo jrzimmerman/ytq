@@ -10,9 +10,9 @@ mod youtube;
 mod youtube_api;
 
 use anyhow::Result;
-use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
 use colored::Colorize;
+use jiff::civil::Date;
 
 #[derive(Parser)]
 #[command(name = "ytq", version, about, long_about = None)]
@@ -118,7 +118,7 @@ enum Commands {
             value_parser = stats::parse_month,
             conflicts_with_all = ["all", "all_time", "week", "year", "from", "to"]
         )]
-        month: Option<Option<(i32, u32)>>,
+        month: Option<Option<(i16, i8)>>,
 
         /// Last 365 days, or a specific year (YYYY)
         #[arg(
@@ -127,7 +127,7 @@ enum Commands {
             value_parser = stats::parse_year,
             conflicts_with_all = ["all", "all_time", "week", "month", "from", "to"]
         )]
-        year: Option<Option<i32>>,
+        year: Option<Option<i16>>,
 
         /// Start date for custom range (YYYY-MM-DD)
         #[arg(
@@ -136,7 +136,7 @@ enum Commands {
             conflicts_with_all = ["all", "all_time", "week", "month", "year"],
             value_name = "DATE"
         )]
-        from: Option<NaiveDate>,
+        from: Option<Date>,
 
         /// End date for custom range (YYYY-MM-DD)
         #[arg(
@@ -145,7 +145,7 @@ enum Commands {
             conflicts_with_all = ["all", "all_time", "week", "month", "year"],
             value_name = "DATE"
         )]
-        to: Option<NaiveDate>,
+        to: Option<Date>,
     },
 
     /// Update a configuration value
