@@ -1533,6 +1533,113 @@ fn info_reports_the_overridden_paths_and_row_counts() {
         "info should honor YTQ_DATA_DIR, got: {info}"
     );
     assert!(info.contains("Queue Rows:    1"), "got: {info}");
+    assert!(info.contains("Schema Version: 1"), "got: {info}");
+}
+
+#[test]
+fn v0_database_upgrades_to_v1_preserving_rows() {
+    let env = TestEnv::new("v0-upgrade");
+    let db_path = env.data_dir().join("ytq.db");
+
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS queue (
+                id          TEXT PRIMARY KEY,
+                url         TEXT NOT NULL,
+                added_at    TEXT NOT NULL,
+                position    INTEGER NOT NULL UNIQUE
+            );
+            CREATE INDEX IF NOT EXISTS idx_queue_position ON queue(position);
+            CREATE TABLE IF NOT EXISTS metadata (
+                id                TEXT PRIMARY KEY,
+                title             TEXT NOT NULL,
+                channel           TEXT NOT NULL,
+                channel_id        TEXT NOT NULL,
+                duration          TEXT NOT NULL,
+                duration_seconds  INTEGER NOT NULL CHECK (duration_seconds >= 0),
+                published_at      TEXT NOT NULL,
+                category_id       TEXT NOT NULL,
+                tags              TEXT NOT NULL DEFAULT '[]',
+                fetched_at        TEXT NOT NULL,
+                unavailable       INTEGER NOT NULL DEFAULT 0 CHECK (unavailable IN (0, 1)),
+                CHECK (json_valid(tags))
+            );
+            CREATE INDEX IF NOT EXISTS idx_metadata_channel ON metadata(channel);
+            CREATE INDEX IF NOT EXISTS idx_metadata_category ON metadata(category_id);
+            "#,
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO queue (id, url, added_at, position) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                "dQw4w9WgXcQ",
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "2026-01-15T12:00:00Z",
+                1
+            ],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO metadata (id, title, channel, channel_id, duration, duration_seconds, \
+             published_at, category_id, tags, fetched_at, unavailable) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                "dQw4w9WgXcQ",
+                "Never Gonna Give You Up",
+                "Rick Astley",
+                "UCuAXFkgsw1L7xaCfnd5JJOw",
+                "PT3M33S",
+                213,
+                "2009-10-25T06:57:33Z",
+                "10",
+                r#"["music"]"#,
+                "2026-01-15T12:05:00Z",
+                0
+            ],
+        )
+        .unwrap();
+    }
+
+    let info = env.ok(&["info"]);
+    assert!(info.contains("Queue Rows:    1"), "got: {info}");
+    assert!(info.contains("Metadata Rows: 1"), "got: {info}");
+    assert!(info.contains("Schema Version: 1"), "got: {info}");
+
+    let list = env.ok(&["list"]);
+    assert!(list.contains("Never Gonna Give You Up"), "got: {list}");
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    let version: i32 = raw
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
+}
+
+#[test]
+fn newer_schema_version_fails_with_upgrade_message() {
+    let env = TestEnv::new("newer-schema");
+    let db_path = env.data_dir().join("ytq.db");
+
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.pragma_update(None, "user_version", 99).unwrap();
+    }
+
+    let stderr = env.err(&["info"]);
+    assert!(
+        stderr.contains(
+            "database schema version 99 is newer than this ytq supports (1); install a newer ytq"
+        ),
+        "got: {stderr}"
+    );
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    let version: i32 = raw
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 99);
 }
 
 #[test]

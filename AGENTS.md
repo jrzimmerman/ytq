@@ -93,6 +93,8 @@ Let `cargo fmt` handle intra-group ordering.
 
 - Queue and metadata mutations go through the `Db` struct in `src/db.rs`.
 - Open one `Db` per command via `Db::open(&paths.db_file)`.
+- Schema changes use numbered migration steps stamped in SQLite's `PRAGMA user_version`.
+  Never edit a shipped step; add a new numbered step instead.
 - Concurrency is handled by SQLite WAL mode; do not add a separate file-locking layer.
 - Persistence helpers (for non-DB files) return defaults instead of failing on missing files.
 - JSON files are written through `store::write_atomic` (temp file + rename), never `fs::write`.

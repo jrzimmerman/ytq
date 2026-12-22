@@ -551,6 +551,7 @@ pub fn info() -> Result<()> {
     outln!("History:    {}", paths.history_dir.display());
     outln!("Queue Rows:    {}", db.queue_len()?);
     outln!("Metadata Rows: {}", db.metadata_len()?);
+    outln!("Schema Version: {}", db.schema_version()?);
 
     Ok(())
 }

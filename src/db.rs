@@ -6,9 +6,11 @@ use crate::models::{Video, VideoMeta};
 use crate::selection::Selection;
 use crate::youtube_api;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
-use rusqlite::{Connection, OptionalExtension, ToSql, functions::FunctionFlags, params};
+use rusqlite::{
+    Connection, OptionalExtension, ToSql, TransactionBehavior, functions::FunctionFlags, params,
+};
 
 pub enum SelectionOrder {
     Queue,
@@ -57,12 +59,20 @@ fn selection_params<'a>(
     ]
 }
 
-const SCHEMA_SQL: &str = r#"
+// journal_mode = WAL cannot change inside a transaction, so connection pragmas
+// run before the migration transaction begins.
+const CONNECTION_PRAGMAS_SQL: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
+"#;
 
+// Shipped steps are append-only: never edit an existing step; add a new
+// numbered step so existing databases migrate cleanly.
+const MIGRATIONS: &[(i32, &str)] = &[(
+    1,
+    r#"
 CREATE TABLE IF NOT EXISTS queue (
     id          TEXT PRIMARY KEY,
     url         TEXT NOT NULL,
@@ -91,7 +101,10 @@ CREATE INDEX IF NOT EXISTS idx_metadata_category ON metadata(category_id);
 -- on every open from scanning the whole table.
 CREATE INDEX IF NOT EXISTS idx_metadata_zero_duration ON metadata(fetched_at)
     WHERE duration_seconds = 0 AND unavailable = 0;
-"#;
+"#,
+)];
+
+const CURRENT_SCHEMA_VERSION: i32 = MIGRATIONS[MIGRATIONS.len() - 1].0;
 
 /// Wrapper around a SQLite connection holding the ytq queue and metadata tables.
 pub struct Db {
@@ -112,7 +125,7 @@ impl Db {
             .with_context(|| format!("failed to open database: {}", path.display()))?;
         conn.busy_timeout(Duration::from_secs(5))
             .context("failed to configure database busy timeout")?;
-        let db = Self { conn };
+        let mut db = Self { conn };
         db.init_schema()?;
         Ok(db)
     }
@@ -121,12 +134,12 @@ impl Db {
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        let db = Self { conn };
+        let mut db = Self { conn };
         db.init_schema()?;
         Ok(db)
     }
 
-    fn init_schema(&self) -> Result<()> {
+    fn init_schema(&mut self) -> Result<()> {
         self.conn.create_scalar_function(
             "ytq_lower",
             1,
@@ -134,8 +147,42 @@ impl Db {
             |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|s| s.to_lowercase())),
         )?;
         self.conn
-            .execute_batch(SCHEMA_SQL)
-            .context("failed to initialize database schema")?;
+            .execute_batch(CONNECTION_PRAGMAS_SQL)
+            .context("failed to configure database pragmas")?;
+
+        // BEGIN IMMEDIATE serializes concurrent first opens (for example,
+        // parallel ytq add calls) so each migration step runs once.
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("failed to begin schema migration transaction")?;
+        let current: i32 = tx
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .context("failed to read database schema version")?;
+
+        if current < 0 {
+            bail!("invalid database schema version: {current}");
+        }
+        if current > CURRENT_SCHEMA_VERSION {
+            bail!(
+                "database schema version {current} is newer than this ytq supports ({CURRENT_SCHEMA_VERSION}); install a newer ytq"
+            );
+        }
+        if current < CURRENT_SCHEMA_VERSION {
+            for &(version, sql) in MIGRATIONS {
+                if version > current {
+                    tx.execute_batch(sql).with_context(|| {
+                        format!("failed to apply database schema step {version}")
+                    })?;
+                }
+            }
+            tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+                .context("failed to update database schema version")?;
+        }
+
+        tx.commit()
+            .context("failed to commit database schema migration")?;
+
         self.repair_zero_durations()
             .context("failed to repair stored video durations")?;
         Ok(())
@@ -181,6 +228,12 @@ impl Db {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn schema_version(&self) -> Result<i32> {
+        self.conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .context("failed to read database schema version")
     }
 
     // ---------------------------------------------------------------
@@ -680,10 +733,107 @@ mod tests {
         let path = dir.join("ytq.db");
         let db = Db::open(&path).unwrap();
 
+        assert_eq!(db.schema_version().unwrap(), 1);
         assert_eq!(db.queue_len().unwrap(), 0);
         assert_eq!(db.metadata_len().unwrap(), 0);
 
         drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn open_in_memory_stamps_current_schema_version() {
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(db.schema_version().unwrap(), 1);
+    }
+
+    #[test]
+    fn open_upgrades_v0_database_preserving_rows_and_reopen_is_noop() {
+        let dir = temp_db_dir();
+        let path = dir.join("ytq.db");
+
+        {
+            let raw = Connection::open(&path).unwrap();
+            raw.execute_batch(MIGRATIONS[0].1).unwrap();
+            raw.execute(
+                "INSERT INTO queue (id, url, added_at, position) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    "dQw4w9WgXcQ",
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    "2026-01-15T12:00:00Z",
+                    1
+                ],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO metadata (id, title, channel, channel_id, duration, duration_seconds, \
+                 published_at, category_id, tags, fetched_at, unavailable) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    "dQw4w9WgXcQ",
+                    "Never Gonna Give You Up",
+                    "Rick Astley",
+                    "UCuAXFkgsw1L7xaCfnd5JJOw",
+                    "PT3M33S",
+                    213,
+                    "2009-10-25T06:57:33Z",
+                    "10",
+                    r#"["music","80s"]"#,
+                    "2026-01-15T12:05:00Z",
+                    0
+                ],
+            )
+            .unwrap();
+            let v: i32 = raw
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(v, 0);
+        }
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 1);
+        assert_eq!(db.queue_ids().unwrap(), vec!["dQw4w9WgXcQ"]);
+        let meta = db.load_all_metadata().unwrap();
+        assert_eq!(meta["dQw4w9WgXcQ"].title, "Never Gonna Give You Up");
+        assert_eq!(meta["dQw4w9WgXcQ"].duration_seconds, 213);
+        assert_eq!(meta["dQw4w9WgXcQ"].tags, vec!["music", "80s"]);
+        drop(db);
+
+        let reopened = Db::open(&path).unwrap();
+        assert_eq!(reopened.schema_version().unwrap(), 1);
+        assert_eq!(reopened.queue_ids().unwrap(), vec!["dQw4w9WgXcQ"]);
+        assert_eq!(reopened.metadata_len().unwrap(), 1);
+        drop(reopened);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn open_rejects_database_with_newer_schema_version() {
+        let dir = temp_db_dir();
+        let path = dir.join("ytq.db");
+
+        {
+            let raw = Connection::open(&path).unwrap();
+            raw.pragma_update(None, "user_version", 99).unwrap();
+        }
+
+        let err = match Db::open(&path) {
+            Ok(_) => panic!("expected Db::open to fail on newer schema version"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.to_string(),
+            "database schema version 99 is newer than this ytq supports (1); install a newer ytq"
+        );
+
+        let raw = Connection::open(&path).unwrap();
+        let stored: i32 = raw
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(stored, 99);
+        drop(raw);
+
         fs::remove_dir_all(dir).unwrap();
     }
 
