@@ -149,14 +149,21 @@ fn print_add_invalid(input: &str, error: String, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn save_video(db: &Db, paths: &paths::AppPaths, id: &str) -> Result<(Video, AddStatus)> {
+fn save_video(
+    db: &Db,
+    paths: &paths::AppPaths,
+    id: &str,
+    source: Option<&str>,
+) -> Result<(Video, AddStatus)> {
     let video = Video {
         id: id.to_string(),
         url: youtube::build_canonical_url(id),
         added_at: Timestamp::now(),
     };
 
-    if db.add_video(&video)? {
+    let outcome = db.add_video_with_source(&video, source)?;
+
+    if outcome.queued {
         let event = Event {
             timestamp: Timestamp::now(),
             action: Action::Queued,
@@ -166,6 +173,10 @@ fn save_video(db: &Db, paths: &paths::AppPaths, id: &str) -> Result<(Video, AddS
         if let Err(error) = store::log_event(&paths.history_dir, &event) {
             db.remove_video(id)
                 .context("failed to roll back queue insert after history write failed")?;
+            if outcome.source_recorded {
+                db.remove_video_source(id)
+                    .context("failed to roll back video source after history write failed")?;
+            }
             return Err(error);
         }
         Ok((video, AddStatus::Added))
@@ -175,9 +186,9 @@ fn save_video(db: &Db, paths: &paths::AppPaths, id: &str) -> Result<(Video, AddS
     }
 }
 
-pub fn add(input: &str, json: bool) -> Result<()> {
+pub fn add(input: &str, json: bool, source: Option<&str>) -> Result<()> {
     if input == "-" {
-        return add_from_stdin(json);
+        return add_from_stdin(json, source);
     }
 
     // Normalize input before opening the queue, so bad input fails without
@@ -190,11 +201,11 @@ pub fn add(input: &str, json: bool) -> Result<()> {
     let cfg = store::load_config(&paths.config_file)?;
     let db = Db::open(&paths.db_file)?;
 
-    let (video, status) = save_video(&db, &paths, &id)?;
+    let (video, status) = save_video(&db, &paths, &id, source)?;
     print_add_result(input, &video, status, json, !cfg.offline)
 }
 
-fn add_from_stdin(json: bool) -> Result<()> {
+fn add_from_stdin(json: bool, source: Option<&str>) -> Result<()> {
     let paths = paths::AppPaths::init()?;
     let cfg = store::load_config(&paths.config_file)?;
     let db = Db::open(&paths.db_file)?;
@@ -246,7 +257,7 @@ fn add_from_stdin(json: bool) -> Result<()> {
         };
 
         // Write each result only after both the DB insert and history append succeed.
-        let (video, status) = save_video(&db, &paths, &id)?;
+        let (video, status) = save_video(&db, &paths, &id, source)?;
         if status == AddStatus::Added {
             added_any = true;
         }
@@ -274,7 +285,11 @@ pub fn next(target: Option<&str>, selection: &SelectionArgs) -> Result<()> {
     let target_id = target.map(youtube::extract_video_id).transpose()?;
 
     let has_constraints = selection.has_constraints();
-    let selection = selection.resolve(None, || store::load_categories(&paths.categories_file))?;
+    let selection = selection.resolve(
+        None,
+        || store::load_categories(&paths.categories_file),
+        || db.recorded_sources(),
+    )?;
     let video = db.take_matching(&selection, selection_order(cfg.mode), target_id.as_deref())?;
 
     let Some(removed) = video else {
@@ -413,7 +428,11 @@ pub fn search(
     let paths = paths::AppPaths::init()?;
     let cfg = store::load_config(&paths.config_file)?;
     let db = Db::open(&paths.db_file)?;
-    let selection = selection.resolve(query, || store::load_categories(&paths.categories_file))?;
+    let selection = selection.resolve(
+        query,
+        || store::load_categories(&paths.categories_file),
+        || db.recorded_sources(),
+    )?;
     let cap = count.cap(Some(SEARCH_DEFAULT_CAP));
     if json {
         let videos = db.select_videos(&selection, selection_order(cfg.mode), cap)?;
@@ -447,7 +466,11 @@ pub fn list(selection: &SelectionArgs, count: &CountArgs, json: bool) -> Result<
     let db = Db::open(&paths.db_file)?;
 
     let has_constraints = selection.has_constraints();
-    let selection = selection.resolve(None, || store::load_categories(&paths.categories_file))?;
+    let selection = selection.resolve(
+        None,
+        || store::load_categories(&paths.categories_file),
+        || db.recorded_sources(),
+    )?;
     // Always oldest first: `list` is the inventory, `peek` is what plays next.
     if json {
         let queue = db.select_videos(&selection, SelectionOrder::Queue, count.cap(None))?;
@@ -622,7 +645,11 @@ pub fn peek(
     let db = Db::open(&paths.db_file)?;
 
     let has_constraints = selection.has_constraints();
-    let selection = selection.resolve(None, || store::load_categories(&paths.categories_file))?;
+    let selection = selection.resolve(
+        None,
+        || store::load_categories(&paths.categories_file),
+        || db.recorded_sources(),
+    )?;
     let cap = count.cap(Some(n.unwrap_or(PEEK_DEFAULT_CAP)));
     if json {
         let slice = db.select_videos(&selection, selection_order(cfg.mode), cap)?;
@@ -1148,7 +1175,11 @@ fn collect_ids_for_scope(
 pub fn random(selection: &SelectionArgs) -> Result<()> {
     let paths = paths::AppPaths::init()?;
     let db = Db::open(&paths.db_file)?;
-    let selection = selection.resolve(None, || store::load_categories(&paths.categories_file))?;
+    let selection = selection.resolve(
+        None,
+        || store::load_categories(&paths.categories_file),
+        || db.recorded_sources(),
+    )?;
     let video = db.take_matching(&selection, SelectionOrder::Random, None)?;
 
     let Some(removed) = video else {

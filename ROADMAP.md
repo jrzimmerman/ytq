@@ -254,7 +254,10 @@ local cached metadata and never triggers a network request.
 - [ ] Explore a lightweight pinned/up-next list without duplicating the library
 - [ ] Add history lookup, explicit reopen, undo, and timestamp bookmarks
 - [x] Provide structured JSON results and stdin batch addition for companion tools
-- [ ] Record optional addition source, batch ID, and selection method
+- [x] Record per-video addition source (`ytq add --source NAME`) and filter `list`,
+      `peek`, `search`, `next`/`play`/`watch`/`open`, and `random` with
+      `--source NAME[,NAME...]` (including `unknown` for unlabeled videos)
+- [ ] Record optional batch ID and selection method
 
 Example workflows:
 

@@ -41,22 +41,58 @@ const SELECTION_WHERE: &str = "
          AND m.duration_seconds <= :duration))
     AND (:min_duration IS NULL OR (m.unavailable = 0
          AND m.duration_seconds >= :min_duration))
+    AND (:has_source = 0
+         OR (:include_unknown_source = 1 AND vs.source IS NULL)
+         OR (:sources_json IS NOT NULL
+             AND vs.source IN (SELECT value FROM json_each(:sources_json))))
 ";
 
-/// Binds `SELECTION_WHERE`. Every statement using it binds through here, so a
-/// filter cannot be wired up on one command and missed on another.
-fn selection_params<'a>(
+/// Owns the bound values for `SELECTION_WHERE`. Every statement using it binds
+/// through here, so a filter cannot be wired up on one command and missed on another.
+struct SelectionBindings<'a> {
     selection: &'a Selection,
-    target: &'a Option<&'a str>,
-) -> Vec<(&'static str, &'a dyn ToSql)> {
-    vec![
-        (":target", target),
-        (":query", &selection.query),
-        (":category", &selection.category_id),
-        (":channel", &selection.channel),
-        (":duration", &selection.max_duration),
-        (":min_duration", &selection.min_duration),
-    ]
+    target: Option<&'a str>,
+    has_source: i64,
+    include_unknown_source: i64,
+    sources_json: Option<String>,
+}
+
+impl<'a> SelectionBindings<'a> {
+    fn new(selection: &'a Selection, target: Option<&'a str>) -> Result<Self> {
+        let (has_source, include_unknown_source, sources_json) = match &selection.sources {
+            None => (0, 0, None),
+            Some(filter) => (
+                1,
+                i64::from(filter.include_unknown),
+                if filter.names.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::to_string(&filter.names)?)
+                },
+            ),
+        };
+        Ok(Self {
+            selection,
+            target,
+            has_source,
+            include_unknown_source,
+            sources_json,
+        })
+    }
+
+    fn params(&self) -> Vec<(&'static str, &dyn ToSql)> {
+        vec![
+            (":target", &self.target),
+            (":query", &self.selection.query),
+            (":category", &self.selection.category_id),
+            (":channel", &self.selection.channel),
+            (":duration", &self.selection.max_duration),
+            (":min_duration", &self.selection.min_duration),
+            (":has_source", &self.has_source),
+            (":include_unknown_source", &self.include_unknown_source),
+            (":sources_json", &self.sources_json),
+        ]
+    }
 }
 
 // journal_mode = WAL cannot change inside a transaction, so connection pragmas
@@ -70,9 +106,10 @@ PRAGMA busy_timeout = 5000;
 
 // Shipped steps are append-only: never edit an existing step; add a new
 // numbered step so existing databases migrate cleanly.
-const MIGRATIONS: &[(i32, &str)] = &[(
-    1,
-    r#"
+const MIGRATIONS: &[(i32, &str)] = &[
+    (
+        1,
+        r#"
 CREATE TABLE IF NOT EXISTS queue (
     id          TEXT PRIMARY KEY,
     url         TEXT NOT NULL,
@@ -102,9 +139,28 @@ CREATE INDEX IF NOT EXISTS idx_metadata_category ON metadata(category_id);
 CREATE INDEX IF NOT EXISTS idx_metadata_zero_duration ON metadata(fetched_at)
     WHERE duration_seconds = 0 AND unavailable = 0;
 "#,
-)];
+    ),
+    (
+        2,
+        r#"
+CREATE TABLE IF NOT EXISTS video_source (
+    id          TEXT PRIMARY KEY,
+    source      TEXT NOT NULL,
+    recorded_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_video_source_source ON video_source(source);
+"#,
+    ),
+];
 
 const CURRENT_SCHEMA_VERSION: i32 = MIGRATIONS[MIGRATIONS.len() - 1].0;
+
+/// Result of adding a video to the queue, including whether a new
+/// `video_source` row was inserted (used to roll back cleanly on history failure).
+pub struct AddOutcome {
+    pub queued: bool,
+    pub source_recorded: bool,
+}
 
 /// Wrapper around a SQLite connection holding the ytq queue and metadata tables.
 pub struct Db {
@@ -247,13 +303,64 @@ impl Db {
 
     /// Returns true if the video was inserted (false if a row with the same id
     /// already existed).
+    #[cfg(test)]
     pub fn add_video(&self, video: &Video) -> Result<bool> {
-        let mut stmt = self.conn.prepare_cached(
+        Ok(self.add_video_with_source(video, None)?.queued)
+    }
+
+    /// Inserts `video` into the queue and, when `source` is given, records it
+    /// only if the queue insert succeeded and the video has no source yet.
+    pub fn add_video_with_source(&self, video: &Video, source: Option<&str>) -> Result<AddOutcome> {
+        let tx = self.conn.unchecked_transaction()?;
+        let queued = tx.execute(
             "INSERT OR IGNORE INTO queue (id, url, added_at, position) \
              VALUES (?1, ?2, ?3, COALESCE((SELECT MAX(position) FROM queue), 0) + 1)",
-        )?;
-        let n = stmt.execute(params![video.id, video.url, video.added_at])?;
-        Ok(n > 0)
+            params![video.id, video.url, video.added_at],
+        )? > 0;
+        let source_recorded = if queued && let Some(source) = source {
+            tx.execute(
+                "INSERT OR IGNORE INTO video_source (id, source, recorded_at) \
+                 VALUES (?1, ?2, ?3)",
+                params![video.id, source, video.added_at],
+            )? > 0
+        } else {
+            false
+        };
+        tx.commit()?;
+        Ok(AddOutcome {
+            queued,
+            source_recorded,
+        })
+    }
+
+    /// Deletes a video's recorded source. Only used to roll back a newly
+    /// inserted source when writing the history event fails.
+    pub fn remove_video_source(&self, id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM video_source WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Returns all distinct recorded source names, sorted alphabetically.
+    pub fn recorded_sources(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT source FROM video_source ORDER BY source ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    #[cfg(test)]
+    pub fn video_source(&self, id: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT source FROM video_source WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     /// Returns the queued video with the given id, if present.
@@ -368,11 +475,13 @@ impl Db {
         let sql = format!(
             "SELECT q.id, q.url, q.added_at FROM queue q
              LEFT JOIN metadata m ON m.id = q.id
+             LEFT JOIN video_source vs ON vs.id = q.id
              WHERE {SELECTION_WHERE} ORDER BY {} LIMIT :limit",
             order.sql()
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let mut params = selection_params(selection, &None);
+        let bindings = SelectionBindings::new(selection, None)?;
+        let mut params = bindings.params();
         params.push((":limit", &limit));
         let rows = stmt.query_map(params.as_slice(), |row| {
             Ok(Video {
@@ -395,26 +504,25 @@ impl Db {
     ) -> Result<Option<RemovedVideo>> {
         let sql = format!(
             "DELETE FROM queue WHERE id = (
-                SELECT q.id FROM queue q LEFT JOIN metadata m ON m.id = q.id
+                SELECT q.id FROM queue q
+                LEFT JOIN metadata m ON m.id = q.id
+                LEFT JOIN video_source vs ON vs.id = q.id
                 WHERE {SELECTION_WHERE} ORDER BY {} LIMIT 1
              ) RETURNING id, url, added_at, position",
             order.sql()
         );
+        let bindings = SelectionBindings::new(selection, target)?;
         self.conn
-            .query_row(
-                &sql,
-                selection_params(selection, &target).as_slice(),
-                |row| {
-                    Ok(RemovedVideo {
-                        video: Video {
-                            id: row.get(0)?,
-                            url: row.get(1)?,
-                            added_at: row.get(2)?,
-                        },
-                        position: row.get(3)?,
-                    })
-                },
-            )
+            .query_row(&sql, bindings.params().as_slice(), |row| {
+                Ok(RemovedVideo {
+                    video: Video {
+                        id: row.get(0)?,
+                        url: row.get(1)?,
+                        added_at: row.get(2)?,
+                    },
+                    position: row.get(3)?,
+                })
+            })
             .optional()
             .map_err(Into::into)
     }
@@ -755,7 +863,7 @@ mod tests {
         let path = dir.join("ytq.db");
         let db = Db::open(&path).unwrap();
 
-        assert_eq!(db.schema_version().unwrap(), 1);
+        assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert_eq!(db.queue_len().unwrap(), 0);
         assert_eq!(db.metadata_len().unwrap(), 0);
 
@@ -766,7 +874,7 @@ mod tests {
     #[test]
     fn open_in_memory_stamps_current_schema_version() {
         let db = Db::open_in_memory().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 1);
+        assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
     }
 
     #[test]
@@ -841,7 +949,7 @@ mod tests {
         }
 
         let db = Db::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 1);
+        assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert_eq!(db.queue_ids().unwrap(), vec!["dQw4w9WgXcQ"]);
         let meta = db.load_all_metadata().unwrap();
         assert_eq!(meta["dQw4w9WgXcQ"].title, "Never Gonna Give You Up");
@@ -856,7 +964,7 @@ mod tests {
         }
 
         let reopened = Db::open(&path).unwrap();
-        assert_eq!(reopened.schema_version().unwrap(), 1);
+        assert_eq!(reopened.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         let recreated: i64 = reopened
             .conn
             .query_row(
@@ -886,7 +994,7 @@ mod tests {
             .unwrap();
 
         let reader = Db::open(&path).unwrap();
-        assert_eq!(reader.schema_version().unwrap(), 1);
+        assert_eq!(reader.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert_eq!(reader.queue_len().unwrap(), 1);
 
         drop(reader);
@@ -911,7 +1019,9 @@ mod tests {
         };
         assert_eq!(
             err.to_string(),
-            "database schema version 99 is newer than this ytq supports (1); install a newer ytq"
+            format!(
+                "database schema version 99 is newer than this ytq supports ({CURRENT_SCHEMA_VERSION}); install a newer ytq"
+            )
         );
 
         let raw = Connection::open(&path).unwrap();
@@ -1141,5 +1251,182 @@ mod tests {
         }
         let ids = db.queue_ids().unwrap();
         assert_eq!(ids, vec!["aaaaaaaaaa1", "bbbbbbbbbb2"]);
+    }
+
+    #[test]
+    fn open_upgrades_v1_database_to_v2_with_video_source_table() {
+        let dir = temp_db_dir();
+        let path = dir.join("ytq.db");
+
+        {
+            let raw = Connection::open(&path).unwrap();
+            raw.execute_batch(MIGRATIONS[0].1).unwrap();
+            raw.pragma_update(None, "user_version", 1).unwrap();
+            raw.execute(
+                "INSERT INTO queue (id, url, added_at, position) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    "dQw4w9WgXcQ",
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    "2026-01-15T12:00:00Z",
+                    1
+                ],
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 2);
+        assert_eq!(db.queue_ids().unwrap(), vec!["dQw4w9WgXcQ"]);
+        assert_eq!(db.recorded_sources().unwrap(), Vec::<String>::new());
+
+        let has_index: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_video_source_source'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_index, 1);
+
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn add_video_with_source_keeps_earliest_and_ignores_already_queued() {
+        let db = Db::open_in_memory().unwrap();
+
+        // Plain add records no source.
+        let plain = db
+            .add_video_with_source(&sample_video("plain000001"), None)
+            .unwrap();
+        assert!(plain.queued);
+        assert!(!plain.source_recorded);
+        assert_eq!(db.video_source("plain000001").unwrap(), None);
+
+        // Already in queue: adding again with a source changes nothing.
+        let dup_plain = db
+            .add_video_with_source(&sample_video("plain000001"), Some("tabs"))
+            .unwrap();
+        assert!(!dup_plain.queued);
+        assert!(!dup_plain.source_recorded);
+        assert_eq!(db.video_source("plain000001").unwrap(), None);
+
+        // New video with a source records it.
+        let first = db
+            .add_video_with_source(&sample_video("sourced0001"), Some("tabs"))
+            .unwrap();
+        assert!(first.queued);
+        assert!(first.source_recorded);
+        assert_eq!(
+            db.video_source("sourced0001").unwrap().as_deref(),
+            Some("tabs")
+        );
+
+        // Re-adding while queued keeps the existing source.
+        let dup_sourced = db
+            .add_video_with_source(&sample_video("sourced0001"), Some("channel"))
+            .unwrap();
+        assert!(!dup_sourced.queued);
+        assert!(!dup_sourced.source_recorded);
+        assert_eq!(
+            db.video_source("sourced0001").unwrap().as_deref(),
+            Some("tabs")
+        );
+
+        // Removing the queue row keeps video_source, and re-adding keeps the earliest.
+        assert!(db.remove_video("sourced0001").unwrap().is_some());
+        assert_eq!(
+            db.video_source("sourced0001").unwrap().as_deref(),
+            Some("tabs")
+        );
+
+        let readded = db
+            .add_video_with_source(&sample_video("sourced0001"), Some("channel"))
+            .unwrap();
+        assert!(readded.queued);
+        assert!(!readded.source_recorded);
+        assert_eq!(
+            db.video_source("sourced0001").unwrap().as_deref(),
+            Some("tabs")
+        );
+    }
+
+    #[test]
+    fn source_filter_selects_and_takes_matching_rows_while_keeping_video_source() {
+        use crate::selection::SourceFilter;
+
+        let db = Db::open_in_memory().unwrap();
+        db.add_video_with_source(&sample_video("tabs0000001"), Some("tabs"))
+            .unwrap();
+        db.add_video_with_source(&sample_video("chan0000001"), Some("channel"))
+            .unwrap();
+        db.add_video_with_source(&sample_video("plain000001"), None)
+            .unwrap();
+        db.add_video_with_source(&sample_video("tabs0000002"), Some("tabs"))
+            .unwrap();
+
+        assert_eq!(db.recorded_sources().unwrap(), vec!["channel", "tabs"]);
+
+        let tabs_only = Selection {
+            sources: Some(SourceFilter {
+                names: vec!["tabs".into()],
+                include_unknown: false,
+            }),
+            ..Selection::default()
+        };
+        let ids: Vec<String> = db
+            .select_videos(&tabs_only, SelectionOrder::Queue, None)
+            .unwrap()
+            .into_iter()
+            .map(|v| v.id)
+            .collect();
+        assert_eq!(ids, vec!["tabs0000001", "tabs0000002"]);
+
+        let unknown_only = Selection {
+            sources: Some(SourceFilter {
+                names: vec![],
+                include_unknown: true,
+            }),
+            ..Selection::default()
+        };
+        let ids: Vec<String> = db
+            .select_videos(&unknown_only, SelectionOrder::Queue, None)
+            .unwrap()
+            .into_iter()
+            .map(|v| v.id)
+            .collect();
+        assert_eq!(ids, vec!["plain000001"]);
+
+        let chan_and_unknown = Selection {
+            sources: Some(SourceFilter {
+                names: vec!["channel".into()],
+                include_unknown: true,
+            }),
+            ..Selection::default()
+        };
+        let ids: Vec<String> = db
+            .select_videos(&chan_and_unknown, SelectionOrder::Queue, None)
+            .unwrap()
+            .into_iter()
+            .map(|v| v.id)
+            .collect();
+        assert_eq!(ids, vec!["chan0000001", "plain000001"]);
+
+        // Atomic take_matching respects SourceFilter and preserves video_source.
+        let popped = db
+            .take_matching(&tabs_only, SelectionOrder::Stack, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(popped.video.id, "tabs0000002");
+        assert_eq!(
+            db.video_source("tabs0000002").unwrap().as_deref(),
+            Some("tabs")
+        );
+        assert_eq!(
+            db.queue_ids().unwrap(),
+            vec!["tabs0000001", "chan0000001", "plain000001"]
+        );
     }
 }

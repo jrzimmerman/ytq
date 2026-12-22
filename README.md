@@ -71,8 +71,8 @@ ytq random
 
 | Command | Shortcut | Aliases | Description |
 |---------|----------|---------|-------------|
-| `ytq add <input>` | `a` | | Add video. Accepts URLs, IDs, or `-` to read one per line from stdin. Supports `--json`. |
-| `ytq next [target]` | `n`, `p`, `w`, `o` | `play`, `watch`, `open` | Open & pop the next matching video. Supports category, channel, and duration filters. |
+| `ytq add <input>` | `a` | | Add video. Accepts URLs, IDs, or `-` to read one per line from stdin. Supports `--json` and optional `--source NAME`. |
+| `ytq next [target]` | `n`, `p`, `w`, `o` | `play`, `watch`, `open` | Open & pop the next matching video. Supports source, category, channel, and duration filters. |
 | `ytq random` | `r` | `lucky` | Open & pop a random matching video. Supports the same filters as `next`. |
 | `ytq search [query]` | | | Search cached titles, channels, and IDs. Supports the same filters, `--limit N` (default 20), `--all`, and `--json`. |
 | `ytq peek [n]` | `k` | | Look ahead. Show the next n videos (default: 1). Supports the same filters, `--limit N`, `--all`, and `--json`. |
@@ -131,6 +131,7 @@ Shared filters for `list`, `peek`, `search`, `next` (including `play`/`watch`/`o
 | `--channel CHANNEL` | Case-insensitive literal substring of the cached channel name. |
 | `--max-duration DURATION` | Inclusive duration ceiling. Accepts positive whole numbers with `s`, `m`, or `h`, such as `90s`, `10m`, `30m`, or `1h`. |
 | `--min-duration DURATION` | Inclusive duration floor, in the same format. Combine it with `--max-duration` for a range; a minimum above the maximum is an error. |
+| `--source NAME[,NAME...]` | Comma-separated source names recorded with `ytq add --source NAME`. Use `unknown` for videos with no recorded source. Names are 1–32 characters of `a-z`, `0-9`, `-`, and `_` (lowercased); `unknown` is reserved on `add`. Each video keeps its earliest recorded source, even after leaving the queue. An unrecorded name fails and lists the recorded sources. |
 
 All supplied filters must match. Missing/unavailable metadata cannot satisfy a
 metadata constraint, and zero/unknown durations cannot satisfy a time budget.
@@ -166,11 +167,12 @@ full count in its header.
 ### Exit Codes
 
 A flag, count, or query value that is wrong on its face, such as `--limit 0`,
-`peek 0`, `--max-duration 30`, `--channel ""`, `search ""`, or `--year 26`, exits
-with status 2, as does any other usage error such as combining `--limit` with
-`--all`. A failure that depends on saved state or on two flags together, such as
-an unknown `--category` or `--from` later than `--to`, exits with status 1, and so
-do malformed video IDs or URLs and bad config values.
+`peek 0`, `--max-duration 30`, `--channel ""`, `search ""`, `add --source unknown`,
+or `--year 26`, exits with status 2, as does any other usage error such as combining
+`--limit` with `--all`. A failure that depends on saved state or on two flags
+together, such as an unknown `--category`, an unrecorded `--source`, or `--from`
+later than `--to`, exits with status 1, and so do malformed video IDs or URLs and
+bad config values.
 
 ### Machine-Readable Output (`--json`) and Batch Add
 
@@ -369,7 +371,7 @@ ytq uses platform-specific paths for data storage. Run `ytq info` to see where y
 | File | Purpose |
 |------|---------|
 | `config.json` | User configuration (mode, offline, API key) |
-| `ytq.db` | SQLite database holding the queue and metadata tables |
+| `ytq.db` | SQLite database holding the queue, metadata, and video source tables |
 | `categories.json` | YouTube video category lookup table |
 | `history/*.jsonl` | Event history logs (partitioned by month) |
 

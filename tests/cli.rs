@@ -1533,11 +1533,11 @@ fn info_reports_the_overridden_paths_and_row_counts() {
         "info should honor YTQ_DATA_DIR, got: {info}"
     );
     assert!(info.contains("Queue Rows:    1"), "got: {info}");
-    assert!(info.contains("Schema Version: 1"), "got: {info}");
+    assert!(info.contains("Schema Version: 2"), "got: {info}");
 }
 
 #[test]
-fn v0_database_upgrades_to_v1_preserving_rows() {
+fn v0_database_upgrades_to_v2_preserving_rows() {
     let env = TestEnv::new("v0-upgrade");
     let db_path = env.data_dir().join("ytq.db");
 
@@ -1605,7 +1605,7 @@ fn v0_database_upgrades_to_v1_preserving_rows() {
     let info = env.ok(&["info"]);
     assert!(info.contains("Queue Rows:    1"), "got: {info}");
     assert!(info.contains("Metadata Rows: 1"), "got: {info}");
-    assert!(info.contains("Schema Version: 1"), "got: {info}");
+    assert!(info.contains("Schema Version: 2"), "got: {info}");
 
     let list = env.ok(&["list"]);
     assert!(list.contains("Never Gonna Give You Up"), "got: {list}");
@@ -1614,7 +1614,7 @@ fn v0_database_upgrades_to_v1_preserving_rows() {
     let version: i32 = raw
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
 }
 
 #[test]
@@ -1630,7 +1630,7 @@ fn newer_schema_version_fails_with_upgrade_message() {
     let stderr = env.err(&["info"]);
     assert!(
         stderr.contains(
-            "database schema version 99 is newer than this ytq supports (1); install a newer ytq"
+            "database schema version 99 is newer than this ytq supports (2); install a newer ytq"
         ),
         "got: {stderr}"
     );
@@ -2459,4 +2459,208 @@ fn fetch_json_errors_on_stderr_and_prints_nothing_when_up_to_date() {
     let up_to_date = env.run(&["fetch", "--json"]);
     assert!(up_to_date.status.success());
     assert!(up_to_date.stdout.is_empty());
+}
+
+fn query_video_source(env: &TestEnv, id: &str) -> Option<String> {
+    let db = rusqlite::Connection::open(env.data_dir().join("ytq.db")).unwrap();
+    db.query_row(
+        "SELECT source FROM video_source WHERE id = ?1",
+        [id],
+        |row| row.get(0),
+    )
+    .ok()
+}
+
+#[test]
+fn add_with_source_records_lowercase_and_plain_add_records_nothing() {
+    let env = TestEnv::new("add-source");
+
+    assert!(
+        env.ok(&["add", "--source", "Tabs", "aaaaaaaaaa1"])
+            .contains("Added:")
+    );
+    assert!(env.ok(&["add", "bbbbbbbbbb2"]).contains("Added:"));
+
+    assert_eq!(
+        query_video_source(&env, "aaaaaaaaaa1").as_deref(),
+        Some("tabs")
+    );
+    assert_eq!(query_video_source(&env, "bbbbbbbbbb2"), None);
+}
+
+#[test]
+fn add_with_source_keeps_earliest_and_ignores_already_queued() {
+    let env = TestEnv::new("add-source-earliest");
+
+    env.ok(&["add", "--source", "tabs", "aaaaaaaaaa1"]);
+    let dup = env.ok(&["add", "--source", "channel", "aaaaaaaaaa1"]);
+    assert!(dup.contains("already in queue"), "{dup}");
+    assert_eq!(
+        query_video_source(&env, "aaaaaaaaaa1").as_deref(),
+        Some("tabs")
+    );
+
+    // Plain add followed by an already-queued add with --source changes nothing.
+    env.ok(&["add", "bbbbbbbbbb2"]);
+    let dup_plain = env.ok(&["add", "--source", "tabs", "bbbbbbbbbb2"]);
+    assert!(dup_plain.contains("already in queue"), "{dup_plain}");
+    assert_eq!(query_video_source(&env, "bbbbbbbbbb2"), None);
+
+    // Removing leaves video_source intact; re-adding with a new source keeps the earliest.
+    env.ok(&["remove", "aaaaaaaaaa1"]);
+    assert_eq!(
+        query_video_source(&env, "aaaaaaaaaa1").as_deref(),
+        Some("tabs")
+    );
+    assert!(
+        env.ok(&["add", "--source", "channel", "aaaaaaaaaa1"])
+            .contains("Added:")
+    );
+    assert_eq!(
+        query_video_source(&env, "aaaaaaaaaa1").as_deref(),
+        Some("tabs")
+    );
+}
+
+#[test]
+fn add_rejects_bad_and_reserved_source_names() {
+    let env = TestEnv::new("add-source-invalid");
+    let too_long = "a".repeat(33);
+
+    for bad in [
+        "",
+        "   ",
+        "bad space",
+        "tabs!",
+        "unknown",
+        "UNKNOWN",
+        &too_long,
+    ] {
+        let output = env.run(&["add", "--source", bad, "dQw4w9WgXcQ"]);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "expected exit 2 for --source {bad:?}, stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(env.ok(&["list"]).contains("Queue is empty"));
+}
+
+#[test]
+fn list_peek_and_search_filter_by_source_and_unknown() {
+    let env = TestEnv::new("source-filter-read");
+    env.ok(&["add", "--source", "tabs", "aaaaaaaaaa1"]);
+    env.ok(&["add", "--source", "channel", "bbbbbbbbbb2"]);
+    env.ok(&["add", "cccccccccc3"]);
+    env.ok(&["add", "--source", "tabs", "dddddddddd4"]);
+
+    let list_tabs = env.ok(&["list", "--source", "tabs"]);
+    assert!(
+        list_tabs.contains("2 of 4 videos in queue match:"),
+        "{list_tabs}"
+    );
+
+    for (filter, expected) in [
+        ("tabs", vec!["aaaaaaaaaa1", "dddddddddd4"]),
+        ("TABS", vec!["aaaaaaaaaa1", "dddddddddd4"]),
+        (
+            "channel,tabs",
+            vec!["aaaaaaaaaa1", "bbbbbbbbbb2", "dddddddddd4"],
+        ),
+        ("unknown", vec!["cccccccccc3"]),
+        ("channel,unknown", vec!["bbbbbbbbbb2", "cccccccccc3"]),
+    ] {
+        for base in [vec!["list"], vec!["peek", "99"], vec!["search", "--all"]] {
+            let mut args = base;
+            args.extend(["--source", filter]);
+            assert_eq!(table_ids(&env.ok(&args)), expected, "{args:?}");
+        }
+    }
+
+    // Target mismatch on next with --source leaves the queue untouched.
+    let mismatch = env.err(&["next", "bbbbbbbbbb2", "--source", "tabs"]);
+    assert!(mismatch.contains("does not match filters"), "{mismatch}");
+    assert!(env.ok(&["list"]).contains("4 videos in queue"));
+}
+
+#[test]
+fn source_filter_reports_unrecorded_names_with_recorded_list() {
+    let env = TestEnv::new("source-typo");
+
+    // Empty database with no recorded sources.
+    let empty_err = env.err(&["list", "--source", "tabs"]);
+    assert!(
+        empty_err.contains("no sources have been recorded yet"),
+        "{empty_err}"
+    );
+    assert!(
+        env.ok(&["list", "--source", "unknown"])
+            .contains("Queue is empty")
+    );
+
+    env.ok(&["add", "--source", "tabs", "aaaaaaaaaa1"]);
+    env.ok(&["add", "--source", "channel", "bbbbbbbbbb2"]);
+
+    for command in SELECTORS {
+        let stderr = env.err(&[command, "--source", "tab"]);
+        assert!(
+            stderr.contains("unknown source 'tab'; recorded sources: channel, tabs"),
+            "{command}: {stderr}"
+        );
+    }
+
+    // `unknown` is always valid even when every queued video has a source.
+    assert!(
+        env.ok(&["list", "--source", "unknown"])
+            .contains("No matching videos")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn filtered_next_and_random_use_source_and_readd_keeps_earliest() {
+    let env = TestEnv::new("source-filter-pop");
+    env.ok(&["add", "--source", "tabs", "aaaaaaaaaa1"]);
+    env.ok(&["add", "--source", "channel", "bbbbbbbbbb2"]);
+    env.ok(&["add", "cccccccccc3"]);
+
+    // `next --source tabs` opens only the tabs video; its source outlives the queue row.
+    let next_out = browser_command(&env, true)
+        .args(["next", "--source", "tabs"])
+        .output()
+        .unwrap();
+    assert!(
+        next_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&next_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&next_out.stdout).contains("aaaaaaaaaa1"));
+    assert_eq!(
+        query_video_source(&env, "aaaaaaaaaa1").as_deref(),
+        Some("tabs")
+    );
+
+    // Re-adding the opened video with another source preserves the earliest source.
+    env.ok(&["add", "--source", "channel", "aaaaaaaaaa1"]);
+    assert_eq!(
+        query_video_source(&env, "aaaaaaaaaa1").as_deref(),
+        Some("tabs")
+    );
+
+    // `random --source unknown` opens only the unlabeled video.
+    let rand_out = browser_command(&env, true)
+        .args(["random", "--source", "unknown"])
+        .output()
+        .unwrap();
+    assert!(
+        rand_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rand_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&rand_out.stdout).contains("cccccccccc3"));
+    assert_eq!(
+        table_ids(&env.ok(&["list"])),
+        vec!["bbbbbbbbbb2", "aaaaaaaaaa1"]
+    );
 }
