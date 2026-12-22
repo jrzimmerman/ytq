@@ -334,6 +334,53 @@ fn filtered_stack_play_restores_original_position_after_failed_launch() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("dddddddddd4"));
 }
 
+// A reader that has gone away, as in `ytq next | true`, used to lose the video:
+// the row was removed, then printing "Opening:" exited before the browser
+// opened or history was written. The video must stay queued instead.
+#[test]
+fn next_and_random_keep_the_video_when_stdout_is_closed() {
+    for command in ["next", "random"] {
+        let env = TestEnv::new("closed-stdout");
+        env.ok(&["add", "dQw4w9WgXcQ"]);
+        env.ok(&["add", "aaaaaaaaaa1"]);
+        let before = env.ok(&["list"]);
+
+        // Closing the read end before spawning makes the first write fail with
+        // EPIPE every time, with no race against the child.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        // On Linux, stand-in launchers record a launch as success, so a
+        // regression that opens anyway shows up as a missing queue row rather
+        // than a real browser window.
+        #[cfg(target_os = "linux")]
+        let mut cmd = browser_command(&env, true);
+        #[cfg(not(target_os = "linux"))]
+        let mut cmd = env.command();
+        let output = cmd
+            .arg(command)
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "`ytq {command}`: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(env.ok(&["list"]), before, "`ytq {command}`");
+        let history: String = fs::read_dir(env.data_dir().join("history"))
+            .unwrap()
+            .map(|file| fs::read_to_string(file.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(history.matches("\"Queued\"").count(), 2, "{history}");
+        assert!(
+            !history.contains("\"Watched\""),
+            "`ytq {command}` recorded a watch it did not open: {history}"
+        );
+    }
+}
+
 /// `searchable_queue` plus a tombstoned row, with timestamps fixed so that the
 /// rendered tables can be compared byte for byte (run with `TZ=UTC`).
 fn golden_queue(env: &TestEnv) {
