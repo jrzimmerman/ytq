@@ -150,38 +150,43 @@ impl Db {
             .execute_batch(CONNECTION_PRAGMAS_SQL)
             .context("failed to configure database pragmas")?;
 
-        // BEGIN IMMEDIATE serializes concurrent first opens (for example,
-        // parallel ytq add calls) so each migration step runs once.
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .context("failed to begin schema migration transaction")?;
-        let current: i32 = tx
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .context("failed to read database schema version")?;
-
-        if current < 0 {
-            bail!("invalid database schema version: {current}");
-        }
+        let current = self.schema_version()?;
         if current > CURRENT_SCHEMA_VERSION {
             bail!(
                 "database schema version {current} is newer than this ytq supports ({CURRENT_SCHEMA_VERSION}); install a newer ytq"
             );
         }
         if current < CURRENT_SCHEMA_VERSION {
-            for &(version, sql) in MIGRATIONS {
-                if version > current {
-                    tx.execute_batch(sql).with_context(|| {
-                        format!("failed to apply database schema step {version}")
-                    })?;
-                }
-            }
-            tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
-                .context("failed to update database schema version")?;
-        }
+            // BEGIN IMMEDIATE serializes concurrent first opens (for example,
+            // parallel ytq add calls) so each migration step runs once.
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .context("failed to begin schema migration transaction")?;
+            let locked_version: i32 = tx
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .context("failed to read database schema version")?;
 
-        tx.commit()
-            .context("failed to commit database schema migration")?;
+            if locked_version > CURRENT_SCHEMA_VERSION {
+                bail!(
+                    "database schema version {locked_version} is newer than this ytq supports ({CURRENT_SCHEMA_VERSION}); install a newer ytq"
+                );
+            }
+            if locked_version < CURRENT_SCHEMA_VERSION {
+                for &(version, sql) in MIGRATIONS {
+                    if version > locked_version {
+                        tx.execute_batch(sql).with_context(|| {
+                            format!("failed to apply database schema step {version}")
+                        })?;
+                    }
+                }
+                tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+                    .context("failed to update database schema version")?;
+            }
+
+            tx.commit()
+                .context("failed to commit database schema migration")?;
+        }
 
         self.repair_zero_durations()
             .context("failed to repair stored video durations")?;
@@ -748,13 +753,41 @@ mod tests {
     }
 
     #[test]
-    fn open_upgrades_v0_database_preserving_rows_and_reopen_is_noop() {
+    fn open_upgrades_v0_database_and_reopen_skips_completed_steps() {
         let dir = temp_db_dir();
         let path = dir.join("ytq.db");
 
         {
             let raw = Connection::open(&path).unwrap();
-            raw.execute_batch(MIGRATIONS[0].1).unwrap();
+            raw.execute_batch(
+                r#"
+                CREATE TABLE queue (
+                    id          TEXT PRIMARY KEY,
+                    url         TEXT NOT NULL,
+                    added_at    TEXT NOT NULL,
+                    position    INTEGER NOT NULL UNIQUE
+                );
+                CREATE INDEX idx_queue_position ON queue(position);
+
+                CREATE TABLE metadata (
+                    id                TEXT PRIMARY KEY,
+                    title             TEXT NOT NULL,
+                    channel           TEXT NOT NULL,
+                    channel_id        TEXT NOT NULL,
+                    duration          TEXT NOT NULL,
+                    duration_seconds  INTEGER NOT NULL CHECK (duration_seconds >= 0),
+                    published_at      TEXT NOT NULL,
+                    category_id       TEXT NOT NULL,
+                    tags              TEXT NOT NULL DEFAULT '[]',
+                    fetched_at        TEXT NOT NULL,
+                    unavailable       INTEGER NOT NULL DEFAULT 0 CHECK (unavailable IN (0, 1)),
+                    CHECK (json_valid(tags))
+                );
+                CREATE INDEX idx_metadata_channel ON metadata(channel);
+                CREATE INDEX idx_metadata_category ON metadata(category_id);
+                "#,
+            )
+            .unwrap();
             raw.execute(
                 "INSERT INTO queue (id, url, added_at, position) VALUES (?1, ?2, ?3, ?4)",
                 params![
@@ -799,12 +832,49 @@ mod tests {
         assert_eq!(meta["dQw4w9WgXcQ"].tags, vec!["music", "80s"]);
         drop(db);
 
+        // Drop a step-1 index so reopening proves step 1 does not rerun.
+        {
+            let raw = Connection::open(&path).unwrap();
+            raw.execute("DROP INDEX idx_metadata_category", []).unwrap();
+        }
+
         let reopened = Db::open(&path).unwrap();
         assert_eq!(reopened.schema_version().unwrap(), 1);
-        assert_eq!(reopened.queue_ids().unwrap(), vec!["dQw4w9WgXcQ"]);
-        assert_eq!(reopened.metadata_len().unwrap(), 1);
+        let recreated: i64 = reopened
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_metadata_category'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(recreated, 0);
         drop(reopened);
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn open_up_to_date_database_does_not_take_write_lock() {
+        let dir = temp_db_dir();
+        let path = dir.join("ytq.db");
+
+        let initial = Db::open(&path).unwrap();
+        initial.add_video(&sample_video("dQw4w9WgXcQ")).unwrap();
+        drop(initial);
+
+        let mut writer = Connection::open(&path).unwrap();
+        let tx = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+
+        let reader = Db::open(&path).unwrap();
+        assert_eq!(reader.schema_version().unwrap(), 1);
+        assert_eq!(reader.queue_len().unwrap(), 1);
+
+        drop(reader);
+        tx.commit().unwrap();
+        drop(writer);
         fs::remove_dir_all(dir).unwrap();
     }
 
