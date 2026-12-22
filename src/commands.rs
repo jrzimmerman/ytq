@@ -21,6 +21,9 @@ pub fn add(input: &str) -> Result<()> {
     let url = youtube::build_canonical_url(&id);
 
     let paths = paths::AppPaths::init()?;
+    // Load config before the insert: a malformed config.json must fail the
+    // command with nothing queued, never after the video is already saved.
+    let cfg = store::load_config(&paths.config_file)?;
     let db = Db::open(&paths.db_file)?;
 
     let video = Video {
@@ -47,7 +50,6 @@ pub fn add(input: &str) -> Result<()> {
         outln!("{} {id}", "Added:".green());
 
         // Hint about fetching metadata when online features are enabled
-        let cfg = store::load_config(&paths.config_file)?;
         if !cfg.offline {
             outln!("  Run {} to get video metadata.", "`ytq fetch`".bold());
         }
