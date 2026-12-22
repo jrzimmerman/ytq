@@ -1370,6 +1370,32 @@ fn add_rejects_invalid_input_without_creating_a_queue() {
     assert!(env.ok(&["list"]).contains("Queue is empty"));
 }
 
+// Review bug: with a malformed config.json, `ytq add` printed "Added:", exited 1
+// and still queued the video. A failing add must leave nothing behind.
+#[test]
+fn add_with_a_malformed_config_fails_without_queueing() {
+    let env = TestEnv::new("add-bad-config");
+    let config_path = env.config_dir().join("config.json");
+    fs::write(&config_path, "{bad").unwrap();
+
+    let output = env.run(&["add", "dQw4w9WgXcQ"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success(), "add succeeded, stdout: {stdout}");
+    assert!(
+        stderr.contains("failed to parse") && stderr.contains("config.json"),
+        "got: {stderr}"
+    );
+    assert!(!stdout.contains("Added:"), "got: {stdout}");
+
+    let history_dir = env.data_dir().join("history");
+    let history_files = fs::read_dir(&history_dir).map_or(0, |entries| entries.count());
+    assert_eq!(history_files, 0, "a Queued event was written");
+
+    fs::remove_file(&config_path).unwrap();
+    assert!(env.ok(&["list"]).contains("Queue is empty"));
+}
+
 #[test]
 fn remove_deletes_the_video_and_is_friendly_when_empty() {
     let env = TestEnv::new("remove");
