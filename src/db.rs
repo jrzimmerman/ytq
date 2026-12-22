@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crate::models::{Video, VideoMeta};
 use crate::selection::Selection;
+use crate::youtube_api;
 
 use anyhow::{Context, Result};
 use jiff::Timestamp;
@@ -86,6 +87,10 @@ CREATE TABLE IF NOT EXISTS metadata (
 );
 CREATE INDEX IF NOT EXISTS idx_metadata_channel ON metadata(channel);
 CREATE INDEX IF NOT EXISTS idx_metadata_category ON metadata(category_id);
+-- Zero-duration rows are few among tens of thousands; this keeps the repair
+-- on every open from scanning the whole table.
+CREATE INDEX IF NOT EXISTS idx_metadata_zero_duration ON metadata(fetched_at)
+    WHERE duration_seconds = 0 AND unavailable = 0;
 "#;
 
 /// Wrapper around a SQLite connection holding the ytq queue and metadata tables.
@@ -131,6 +136,50 @@ impl Db {
         self.conn
             .execute_batch(SCHEMA_SQL)
             .context("failed to initialize database schema")?;
+        self.repair_zero_durations()
+            .context("failed to repair stored video durations")?;
+        Ok(())
+    }
+
+    /// Recomputes `duration_seconds` for rows stored as 0 whose raw duration
+    /// text now parses to more than 0. Versions before day support stored
+    /// day-long durations such as P1DT7H7M30S as 0; the raw text was kept, so
+    /// this needs no network and is a no-op once every row is corrected.
+    fn repair_zero_durations(&self) -> Result<()> {
+        let repairs: Vec<(String, i64)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, duration FROM metadata \
+                 WHERE duration_seconds = 0 AND unavailable = 0",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut repairs = Vec::new();
+            for row in rows {
+                let (id, duration) = row?;
+                if let Some(seconds) = youtube_api::parse_iso8601_duration(&duration)
+                    && seconds > 0
+                {
+                    repairs.push((id, duration_to_sql(seconds)?));
+                }
+            }
+            repairs
+        };
+        if repairs.is_empty() {
+            return Ok(());
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE metadata SET duration_seconds = ?2 \
+                 WHERE id = ?1 AND duration_seconds = 0",
+            )?;
+            for (id, seconds) in &repairs {
+                stmt.execute(params![id, seconds])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 

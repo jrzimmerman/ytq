@@ -26,14 +26,19 @@ static HTTP_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
         .into()
 });
 
-/// Regex for parsing ISO 8601 durations (e.g., PT1H2M3S, PT3M33S, PT45S).
+/// Regex for the ISO 8601 durations YouTube returns: an optional day part, then
+/// an optional time part (e.g., PT3M33S, PT1H2M3S, P1DT7H7M30S, P0D).
 static DURATION_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$").unwrap());
+    LazyLock::new(|| Regex::new(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$").unwrap());
 
 /// Parses an ISO 8601 duration string (e.g., "PT3M33S") into total seconds.
 pub fn parse_iso8601_duration(duration: &str) -> Option<u64> {
     let caps = DURATION_RE.captures(duration)?;
-    if caps.get(1).is_none() && caps.get(2).is_none() && caps.get(3).is_none() {
+    if (1..=4).all(|index| caps.get(index).is_none()) {
+        return None;
+    }
+    // A bare "T" with no time components ("P1DT") is not a valid duration.
+    if duration.ends_with('T') {
         return None;
     }
 
@@ -42,12 +47,13 @@ pub fn parse_iso8601_duration(duration: &str) -> Option<u64> {
             .map(|value| value.as_str().parse::<u64>().ok())
             .unwrap_or(Some(0))
     };
-    let hours = parse_component(1)?;
-    let minutes = parse_component(2)?;
-    let seconds = parse_component(3)?;
+    let days = parse_component(1)?;
+    let hours = parse_component(2)?;
+    let minutes = parse_component(3)?;
+    let seconds = parse_component(4)?;
 
-    hours
-        .checked_mul(3600)?
+    days.checked_mul(86_400)?
+        .checked_add(hours.checked_mul(3600)?)?
         .checked_add(minutes.checked_mul(60)?)?
         .checked_add(seconds)
 }
@@ -286,8 +292,27 @@ mod tests {
         assert_eq!(parse_iso8601_duration("invalid"), None);
         assert_eq!(parse_iso8601_duration(""), None);
         assert_eq!(parse_iso8601_duration("PT"), None);
-        assert_eq!(parse_iso8601_duration("P1D"), None);
         assert_eq!(parse_iso8601_duration("PT18446744073709551615H"), None);
+        assert_eq!(parse_iso8601_duration("P"), None);
+        assert_eq!(parse_iso8601_duration("P1DT"), None);
+        assert_eq!(parse_iso8601_duration("P1H"), None);
+        assert_eq!(parse_iso8601_duration("PT1D"), None);
+        assert_eq!(parse_iso8601_duration("P213503982334602D"), None);
+    }
+
+    // Long live-stream recordings come back with a day part; these were stored
+    // as 0 seconds before the parser accepted days.
+    #[test]
+    fn parse_duration_with_days() {
+        assert_eq!(parse_iso8601_duration("P1DT7H7M30S"), Some(112_050));
+        assert_eq!(parse_iso8601_duration("P1D"), Some(86_400));
+        assert_eq!(parse_iso8601_duration("P2DT45S"), Some(172_845));
+    }
+
+    // YouTube reports live and upcoming videos as P0D.
+    #[test]
+    fn parse_duration_zero_days() {
+        assert_eq!(parse_iso8601_duration("P0D"), Some(0));
     }
 
     #[test]

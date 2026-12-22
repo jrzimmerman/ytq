@@ -1762,3 +1762,58 @@ fn a_day_without_a_local_midnight_still_bounds_a_stats_range() {
     assert!(stats.contains("Since 2026-03-08"), "{stats}");
     assert!(stats.contains("Viewing Sessions:      1"), "{stats}");
 }
+
+/// Inserts a metadata row the way an older ytq stored it, with the raw duration
+/// text and the seconds it computed at the time.
+fn insert_stored_duration(env: &TestEnv, id: &str, duration: &str, seconds: i64, fetched_at: &str) {
+    let db = rusqlite::Connection::open(env.data_dir().join("ytq.db")).unwrap();
+    db.execute(
+        "INSERT INTO metadata (id, title, channel, channel_id, duration, duration_seconds,
+         published_at, category_id, tags, fetched_at, unavailable)
+         VALUES (?1, ?2, 'Stream Channel', 'UCtest', ?3, ?4, '2026-01-01T00:00:00Z', '20', '[]', ?5, 0)",
+        rusqlite::params![id, format!("title-{id}"), duration, seconds, fetched_at],
+    )
+    .unwrap();
+}
+
+// Before day durations parsed, a 31-hour stream such as P1DT7H7M30S was stored
+// as 0 seconds. The raw text is kept, so the next command corrects it offline.
+#[test]
+fn stored_day_durations_are_corrected_without_network() {
+    let env = TestEnv::new("day-duration-repair");
+    for id in ["daylong0001", "livezero001"] {
+        env.ok(&["add", id]);
+    }
+    insert_stored_duration(
+        &env,
+        "daylong0001",
+        "P1DT7H7M30S",
+        0,
+        "2026-01-01T00:00:00Z",
+    );
+    insert_stored_duration(&env, "livezero001", "P0D", 0, "2026-01-01T00:00:00Z");
+    env.ok(&["config", "offline", "true"]);
+
+    let list = env.ok(&["list"]);
+    assert!(list.contains("31:07:30"), "{list}");
+
+    let long = env.ok(&["peek", "5", "--min-duration", "24h"]);
+    assert!(long.contains("daylong0001"), "{long}");
+    assert!(!long.contains("livezero001"), "{long}");
+
+    let db = rusqlite::Connection::open(env.data_dir().join("ytq.db")).unwrap();
+    let stored: Vec<(String, i64)> = db
+        .prepare("SELECT id, duration_seconds FROM metadata ORDER BY id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        stored,
+        vec![
+            ("daylong0001".to_string(), 112_050),
+            ("livezero001".to_string(), 0)
+        ]
+    );
+}
