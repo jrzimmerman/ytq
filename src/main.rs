@@ -23,11 +23,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Add a video to the queue
+    /// Add a video to the queue (or '-' to read one URL/ID per line from stdin)
     #[command(alias = "a")]
     Add {
-        /// Video URL, short link, or video ID
+        /// Video URL, short link, video ID, or '-' to read from stdin
         input: String,
+
+        /// Output results as JSON Lines (one object per line)
+        #[arg(long)]
+        json: bool,
     },
 
     /// Open the next matching video and remove it from the queue
@@ -59,6 +63,10 @@ enum Commands {
 
         #[command(flatten)]
         count: selection::CountArgs,
+
+        /// Output results as JSON Lines (one object per line)
+        #[arg(long)]
+        json: bool,
     },
 
     /// List the current queue, oldest first
@@ -69,6 +77,10 @@ enum Commands {
 
         #[command(flatten)]
         count: selection::CountArgs,
+
+        /// Output results as JSON Lines (one object per line)
+        #[arg(long)]
+        json: bool,
     },
 
     /// Look at the next few videos without opening them
@@ -83,6 +95,10 @@ enum Commands {
 
         #[command(flatten)]
         count: selection::CountArgs,
+
+        /// Output results as JSON Lines (one object per line)
+        #[arg(long)]
+        json: bool,
     },
 
     /// Remove a video by ID or URL
@@ -159,7 +175,18 @@ enum Commands {
 
     /// Show data file locations
     #[command(alias = "i")]
-    Info,
+    Info {
+        /// Output paths, counts, and config as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show queue event history, oldest first
+    History {
+        /// Output events as JSON Lines (one object per line)
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Fetch video metadata from YouTube Data API v3
     #[command(alias = "f")]
@@ -191,6 +218,10 @@ enum Commands {
         /// Force refresh video categories
         #[arg(long)]
         refresh_categories: bool,
+
+        /// Output per-video fetch results as JSON Lines (one object per line)
+        #[arg(long)]
+        json: bool,
     },
 
     /// Open a random matching video and remove it from the queue
@@ -219,19 +250,25 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Add { input } => commands::add(&input),
+        Commands::Add { input, json } => commands::add(&input, json),
         Commands::Next { target, selection } => commands::next(target.as_deref(), &selection),
         Commands::Search {
             query,
             selection,
             count,
-        } => commands::search(query.as_deref(), &selection, &count),
-        Commands::List { selection, count } => commands::list(&selection, &count),
+            json,
+        } => commands::search(query.as_deref(), &selection, &count, json),
+        Commands::List {
+            selection,
+            count,
+            json,
+        } => commands::list(&selection, &count, json),
         Commands::Peek {
             n,
             selection,
             count,
-        } => commands::peek(n, &selection, &count),
+            json,
+        } => commands::peek(n, &selection, &count, json),
         Commands::Remove { target } => commands::remove(&target),
         Commands::Stats {
             wrapped,
@@ -249,7 +286,8 @@ fn run() -> Result<()> {
             commands::stats(wrapped, all_time || all, week, month, year, from, to)
         }
         Commands::Config { key, value } => commands::config(&key, &value),
-        Commands::Info => commands::info(),
+        Commands::Info { json } => commands::info(json),
+        Commands::History { json } => commands::history(json),
         Commands::Fetch {
             target,
             queue,
@@ -258,6 +296,7 @@ fn run() -> Result<()> {
             limit,
             force,
             refresh_categories,
+            json,
         } => {
             if all {
                 warn_deprecated("ytq fetch --all", "ytq fetch --queue --history");
@@ -269,6 +308,7 @@ fn run() -> Result<()> {
                 limit,
                 force,
                 refresh_categories,
+                json,
             )
         }
         Commands::Random { selection } => commands::random(&selection),
@@ -316,5 +356,17 @@ mod tests {
     fn peek_shorthand_conflicts_with_count_flags() {
         assert!(Cli::try_parse_from(["ytq", "peek", "3", "--limit", "3"]).is_err());
         assert!(Cli::try_parse_from(["ytq", "peek", "3", "--all"]).is_err());
+    }
+
+    #[test]
+    fn json_flag_is_accepted_on_machine_readable_commands() {
+        assert!(Cli::try_parse_from(["ytq", "add", "dQw4w9WgXcQ", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["ytq", "add", "-", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["ytq", "list", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["ytq", "peek", "3", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["ytq", "search", "rust", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["ytq", "fetch", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["ytq", "info", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["ytq", "history", "--json"]).is_ok());
     }
 }

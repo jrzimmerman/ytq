@@ -253,7 +253,7 @@ local cached metadata and never triggers a network request.
 - [ ] Add age constraints and a non-destructive `pick --count N` shortlist
 - [ ] Explore a lightweight pinned/up-next list without duplicating the library
 - [ ] Add history lookup, explicit reopen, undo, and timestamp bookmarks
-- [ ] Provide structured JSON results and stdin batch addition for companion tools
+- [x] Provide structured JSON results and stdin batch addition for companion tools
 - [ ] Record optional addition source, batch ID, and selection method
 
 Example workflows:

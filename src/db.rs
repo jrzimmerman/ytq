@@ -198,6 +198,23 @@ impl Db {
         Ok(n > 0)
     }
 
+    /// Returns the queued video with the given id, if present.
+    pub fn get_video(&self, id: &str) -> Result<Option<Video>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT id, url, added_at FROM queue WHERE id = ?1")?;
+        let video = stmt
+            .query_row(params![id], |row| {
+                Ok(Video {
+                    id: row.get(0)?,
+                    url: row.get(1)?,
+                    added_at: row.get(2)?,
+                })
+            })
+            .optional()?;
+        Ok(video)
+    }
+
     /// Removes and returns the front of the queue (lowest position).
     #[cfg(test)]
     pub fn pop_front(&self) -> Result<Option<Video>> {

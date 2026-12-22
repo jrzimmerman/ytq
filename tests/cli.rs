@@ -1881,3 +1881,475 @@ fn fetch_retries_zero_durations_after_a_day_and_keeps_them_on_failure() {
     assert_eq!(fetched_at, day_and_a_bit_ago.to_string());
     assert_eq!(unavailable, 0);
 }
+
+#[test]
+fn add_json_reports_added_and_already_queued_without_text_hint() {
+    let env = TestEnv::new("add-json");
+    env.ok(&["config", "offline", "false"]);
+
+    let first_out = env.ok(&["add", "--json", "dQw4w9WgXcQ"]);
+    let first_lines: Vec<&str> = first_out.lines().collect();
+    assert_eq!(first_lines.len(), 1, "{first_out}");
+    let first: serde_json::Value = serde_json::from_str(first_lines[0]).unwrap();
+    assert_eq!(first["input"], "dQw4w9WgXcQ");
+    assert_eq!(first["id"], "dQw4w9WgXcQ");
+    assert_eq!(first["url"], "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    assert_eq!(first["status"], "added");
+    assert!(first["added_at"].is_string(), "{first}");
+    assert!(first.get("error").is_none(), "{first}");
+    assert!(!first_out.contains("ytq fetch"), "{first_out}");
+
+    let dup_input = "https://youtu.be/dQw4w9WgXcQ";
+    let dup_out = env.ok(&["add", "--json", dup_input]);
+    let dup: serde_json::Value = serde_json::from_str(dup_out.trim()).unwrap();
+    assert_eq!(dup["input"], dup_input);
+    assert_eq!(dup["id"], "dQw4w9WgXcQ");
+    assert_eq!(dup["added_at"], first["added_at"]);
+    assert_eq!(dup["status"], "already_queued");
+    assert!(dup.get("error").is_none(), "{dup}");
+
+    let bad = env.run(&["add", "--json", "not-a-valid-id"]);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(bad.stdout.is_empty());
+    assert!(!bad.stderr.is_empty());
+}
+
+#[test]
+fn batch_add_from_stdin_processes_every_line_and_exits_one_on_invalid() {
+    use std::io::Write;
+
+    let env = TestEnv::new("batch-add");
+    let mut child = env
+        .command()
+        .args(["add", "-", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "https://youtu.be/aaaaaaaaaa1").unwrap();
+        writeln!(stdin).unwrap();
+        writeln!(stdin, "   ").unwrap();
+        writeln!(stdin, "aaaaaaaaaa1").unwrap();
+        writeln!(stdin, "https://www.youtube.com/playlist?list=PL123").unwrap();
+        stdin.write_all(b"\xff\xfe\n").unwrap();
+        writeln!(stdin, "bbbbbbbbbb2").unwrap();
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 5, "{stdout}");
+    assert_eq!(rows[0]["status"], "added");
+    assert_eq!(rows[0]["id"], "aaaaaaaaaa1");
+    assert_eq!(rows[1]["status"], "already_queued");
+    assert_eq!(rows[1]["id"], "aaaaaaaaaa1");
+    assert_eq!(rows[1]["added_at"], rows[0]["added_at"]);
+    assert_eq!(rows[2]["status"], "invalid");
+    assert_eq!(
+        rows[2]["input"],
+        "https://www.youtube.com/playlist?list=PL123"
+    );
+    assert!(rows[2]["id"].is_null());
+    assert!(rows[2]["error"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(rows[3]["status"], "invalid");
+    assert!(rows[3]["id"].is_null());
+    assert!(
+        rows[3]["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("invalid UTF-8"))
+    );
+    assert_eq!(rows[4]["status"], "added");
+    assert_eq!(rows[4]["id"], "bbbbbbbbbb2");
+
+    // Both valid videos were persisted to SQLite and logged to history.
+    let list_out = env.ok(&["list", "--json"]);
+    let queued_ids: Vec<String> = list_out
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(queued_ids, vec!["aaaaaaaaaa1", "bbbbbbbbbb2"]);
+
+    let hist_out = env.ok(&["history", "--json"]);
+    assert_eq!(hist_out.lines().count(), 2, "{hist_out}");
+
+    // All-valid batch exits 0.
+    let mut ok_child = env
+        .command()
+        .args(["add", "-", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(ok_child.stdin.as_mut().unwrap(), "cccccccccc3").unwrap();
+    let ok_out = ok_child.wait_with_output().unwrap();
+    assert!(ok_out.status.success());
+    let ok_row: serde_json::Value =
+        serde_json::from_str(std::str::from_utf8(&ok_out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(ok_row["status"], "added");
+    assert_eq!(ok_row["id"], "cccccccccc3");
+}
+
+#[test]
+fn batch_add_text_reports_each_line_and_prints_one_fetch_hint() {
+    use std::io::Write;
+
+    let env = TestEnv::new("batch-add-text");
+    env.ok(&["config", "offline", "false"]);
+
+    let mut child = env
+        .command()
+        .args(["add", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "aaaaaaaaaa1").unwrap();
+        writeln!(stdin, "aaaaaaaaaa1").unwrap();
+        writeln!(stdin, "https://www.youtube.com/playlist?list=PL123").unwrap();
+        writeln!(stdin, "bbbbbbbbbb2").unwrap();
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("Added: aaaaaaaaaa1"), "{stdout}");
+    assert!(
+        stdout.contains("Video already in queue: aaaaaaaaaa1"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Invalid: https://www.youtube.com/playlist?list=PL123"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Added: bbbbbbbbbb2"), "{stdout}");
+    assert_eq!(stdout.matches("ytq fetch").count(), 1, "{stdout}");
+}
+
+#[test]
+fn batch_add_does_not_panic_when_stdout_closes() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let env = TestEnv::new("batch-add-broken-pipe");
+    let mut child = env
+        .command()
+        .args(["add", "-", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    // Send the first video and read its printed JSON line, then close stdout so
+    // the next write hits BrokenPipe after the first video is saved.
+    writeln!(stdin, "aaaaaaa0000").unwrap();
+    stdin.flush().unwrap();
+    let mut first_line = String::new();
+    reader.read_line(&mut first_line).unwrap();
+    let first: serde_json::Value = serde_json::from_str(first_line.trim()).unwrap();
+    assert_eq!(first["id"], "aaaaaaa0000");
+    assert_eq!(first["status"], "added");
+    drop(reader);
+
+    for i in 1..200 {
+        if writeln!(stdin, "aaaaaaa{i:04}").is_err() {
+            break;
+        }
+    }
+    drop(stdin);
+
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("panicked"),
+        "`ytq add - --json` panicked on a closed pipe: {stderr}"
+    );
+
+    // Every video persisted before BrokenPipe is present in both queue and history.
+    let queued_ids: Vec<String> = env
+        .ok(&["list", "--json"])
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<serde_json::Value>(l).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let history_ids: Vec<String> = env
+        .ok(&["history", "--json"])
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<serde_json::Value>(l).unwrap()["video_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert!(queued_ids.contains(&"aaaaaaa0000".to_string()));
+    assert_eq!(queued_ids, history_ids);
+}
+
+#[test]
+fn list_peek_and_search_json_share_row_shape_and_keep_text_default() {
+    let env = TestEnv::new("list-peek-search-json");
+
+    // Empty queue emits 0 lines in --json mode.
+    let empty_list = env.run(&["list", "--json"]);
+    assert!(empty_list.status.success());
+    assert!(empty_list.stdout.is_empty());
+    assert!(empty_list.stderr.is_empty());
+
+    searchable_queue(&env);
+    env.ok(&["add", "ffffffffff6"]);
+    let db = rusqlite::Connection::open(env.data_dir().join("ytq.db")).unwrap();
+    db.execute(
+        "INSERT INTO metadata (id, title, channel, channel_id, duration, duration_seconds,
+         published_at, category_id, tags, fetched_at, unavailable)
+         VALUES ('ffffffffff6', '', '', '', '', 0, '2026-01-01T00:00:00Z', '', '[]', '2026-01-01T00:00:00Z', 1)",
+        [],
+    )
+    .unwrap();
+
+    // Piped text output remains the default when --json is omitted.
+    let text_list = env.ok(&["list"]);
+    assert!(text_list.contains("6 videos in queue:"), "{text_list}");
+
+    let list_out = env.ok(&["list", "--json"]);
+    let rows: Vec<serde_json::Value> = list_out
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 6, "{list_out}");
+    assert_eq!(rows[0]["id"], "aaaaaaaaaa1");
+    assert_eq!(
+        rows[0]["url"],
+        "https://www.youtube.com/watch?v=aaaaaaaaaa1"
+    );
+    assert!(rows[0]["added_at"].is_string());
+    assert_eq!(rows[0]["metadata"]["title"], "Rust in ten minutes");
+    assert_eq!(rows[0]["metadata"]["unavailable"], false);
+    assert_eq!(rows[4]["id"], "eeeeeeeeee5");
+    assert!(rows[4]["metadata"].is_null());
+    assert_eq!(rows[5]["id"], "ffffffffff6");
+    assert_eq!(rows[5]["metadata"]["unavailable"], true);
+
+    // Truncated --json queries omit the stderr "More matches" notice.
+    let limited_list = env.run(&["list", "--json", "--limit", "2"]);
+    assert!(limited_list.status.success());
+    assert!(limited_list.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(limited_list.stdout)
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+
+    let peek_out = env.ok(&["peek", "2", "--json"]);
+    let peek_rows: Vec<serde_json::Value> = peek_out
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(peek_rows.len(), 2);
+    assert_eq!(peek_rows[0]["id"], "aaaaaaaaaa1");
+    assert_eq!(peek_rows[1]["id"], "bbbbbbbbbb2");
+
+    let search_out = env.run(&["search", "rust", "--json", "--limit", "1"]);
+    assert!(search_out.status.success());
+    assert!(search_out.stderr.is_empty());
+    let search_row: serde_json::Value =
+        serde_json::from_str(std::str::from_utf8(&search_out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(search_row["id"], "aaaaaaaaaa1");
+    assert_eq!(search_row["metadata"]["title"], "Rust in ten minutes");
+
+    let no_match = env.run(&["search", "does-not-exist", "--json"]);
+    assert!(no_match.status.success());
+    assert!(no_match.stdout.is_empty());
+    assert!(no_match.stderr.is_empty());
+}
+
+#[test]
+fn info_json_reports_paths_counts_and_config_without_api_key() {
+    let env = TestEnv::new("info-json");
+    let default_out = env.ok(&["info", "--json"]);
+    let default_info: serde_json::Value = serde_json::from_str(default_out.trim()).unwrap();
+    assert_eq!(
+        default_info["paths"]["config"],
+        env.config_dir()
+            .join("config.json")
+            .to_string_lossy()
+            .as_ref()
+    );
+    assert_eq!(
+        default_info["paths"]["database"],
+        env.data_dir().join("ytq.db").to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        default_info["paths"]["categories"],
+        env.data_dir()
+            .join("categories.json")
+            .to_string_lossy()
+            .as_ref()
+    );
+    assert_eq!(
+        default_info["paths"]["history"],
+        env.data_dir().join("history").to_string_lossy().as_ref()
+    );
+    assert_eq!(default_info["counts"]["queue"], 0);
+    assert_eq!(default_info["counts"]["metadata"], 0);
+    assert_eq!(default_info["config"]["mode"], "queue");
+    assert_eq!(default_info["config"]["offline"], true);
+    assert_eq!(default_info["config"]["api_key_set"], false);
+
+    let secret = "super-secret-api-key-999";
+    env.ok(&["config", "mode", "stack"]);
+    env.ok(&["config", "offline", "false"]);
+    env.ok(&["config", "youtube_api_key", secret]);
+    env.ok(&["add", "aaaaaaaaaa1"]);
+
+    let configured_out = env.ok(&["info", "--json"]);
+    assert!(!configured_out.contains(secret), "{configured_out}");
+    let configured: serde_json::Value = serde_json::from_str(configured_out.trim()).unwrap();
+    assert_eq!(configured["counts"]["queue"], 1);
+    assert_eq!(configured["config"]["mode"], "stack");
+    assert_eq!(configured["config"]["offline"], false);
+    assert_eq!(configured["config"]["api_key_set"], true);
+}
+
+#[test]
+fn history_json_streams_oldest_first_and_fails_on_malformed_line() {
+    let env = TestEnv::new("history-json");
+
+    let empty = env.run(&["history", "--json"]);
+    assert!(empty.status.success());
+    assert!(empty.stdout.is_empty());
+
+    // Place out-of-order timestamps inside one file so filename order alone
+    // cannot produce the asserted chronological sequence.
+    write_history(
+        &env,
+        "2025-01",
+        &[
+            r#"{"timestamp":"2025-01-20T00:00:00Z","action":"Skipped","video_id":"bbbbbbbbbb2","time_in_queue_sec":null}"#,
+            r#"{"timestamp":"2025-01-10T00:00:00Z","action":"Queued","video_id":"aaaaaaaaaa1","time_in_queue_sec":null}"#,
+        ],
+    );
+    write_history(
+        &env,
+        "2025-02",
+        &[
+            r#"{"timestamp":"2025-02-02T00:00:00Z","action":"Watched","video_id":"cccccccccc3","time_in_queue_sec":120}"#,
+        ],
+    );
+
+    let out = env.ok(&["history", "--json"]);
+    let rows: Vec<serde_json::Value> = out
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 3, "{out}");
+    assert_eq!(rows[0]["video_id"], "aaaaaaaaaa1");
+    assert_eq!(rows[0]["action"], "Queued");
+    assert!(rows[0]["time_in_queue_sec"].is_null());
+    assert_eq!(rows[1]["video_id"], "bbbbbbbbbb2");
+    assert_eq!(rows[1]["action"], "Skipped");
+    assert_eq!(rows[2]["video_id"], "cccccccccc3");
+    assert_eq!(rows[2]["action"], "Watched");
+    assert_eq!(rows[2]["time_in_queue_sec"], 120);
+
+    // Malformed line fails history --json with exit 1, while stats still tolerates it.
+    write_history(
+        &env,
+        "2025-02",
+        &[
+            r#"{"timestamp":"2025-02-02T00:00:00Z","action":"Watched","video_id":"cccccccccc3","time_in_queue_sec":120}"#,
+            "not valid json",
+        ],
+    );
+    let err = env.run(&["history", "--json"]);
+    assert_eq!(err.status.code(), Some(1));
+    assert!(err.stdout.is_empty());
+    let stderr = String::from_utf8(err.stderr).unwrap();
+    assert!(stderr.contains("line 2"), "{stderr}");
+
+    env.ok(&["stats", "--all-time"]);
+}
+
+#[test]
+fn history_text_prints_empty_message_and_events_oldest_first() {
+    let env = TestEnv::new("history-text");
+
+    let empty = env.ok(&["history"]);
+    assert!(empty.contains("No history events."), "{empty}");
+
+    write_history(
+        &env,
+        "2025-01",
+        &[
+            r#"{"timestamp":"2025-01-20T12:00:00Z","action":"Watched","video_id":"bbbbbbbbbb2","time_in_queue_sec":60}"#,
+            r#"{"timestamp":"2025-01-10T08:00:00Z","action":"Queued","video_id":"aaaaaaaaaa1","time_in_queue_sec":null}"#,
+        ],
+    );
+
+    let out = utc_stdout(&env, &["history"]);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(
+        lines[0].contains("2025-01-10 08:00")
+            && lines[0].contains("Queued")
+            && lines[0].contains("aaaaaaaaaa1"),
+        "{out}"
+    );
+    assert!(
+        lines[1].contains("2025-01-20 12:00")
+            && lines[1].contains("Watched")
+            && lines[1].contains("bbbbbbbbbb2"),
+        "{out}"
+    );
+}
+
+#[test]
+fn fetch_json_errors_on_stderr_and_prints_nothing_when_up_to_date() {
+    let env = TestEnv::new("fetch-json");
+
+    let offline = env.run(&["fetch", "--json"]);
+    assert_eq!(offline.status.code(), Some(1));
+    assert!(offline.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&offline.stderr).contains("online features are disabled"));
+
+    env.ok(&["config", "offline", "false"]);
+    let no_key = env.run(&["fetch", "--json"]);
+    assert_eq!(no_key.status.code(), Some(1));
+    assert!(no_key.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&no_key.stderr).contains("no YouTube Data API key configured"));
+
+    // With categories cached and an empty queue, fetch --json succeeds with 0 stdout lines.
+    env.ok(&["config", "youtube_api_key", "fake-key-no-network"]);
+    fs::write(env.data_dir().join("categories.json"), r#"{"28":"Tech"}"#).unwrap();
+    let up_to_date = env.run(&["fetch", "--json"]);
+    assert!(up_to_date.status.success());
+    assert!(up_to_date.stdout.is_empty());
+}

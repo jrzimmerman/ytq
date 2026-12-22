@@ -143,7 +143,7 @@ fn api_error_message(api: &str, status: u16, body: &str) -> String {
 /// throw away everything already downloaded.
 pub fn fetch_video_metadata<F>(ids: &[String], api_key: &str, mut on_chunk: F) -> Result<()>
 where
-    F: FnMut(Vec<VideoMeta>) -> Result<()>,
+    F: FnMut(&[String], Vec<VideoMeta>) -> Result<()>,
 {
     let total = ids.len();
 
@@ -247,7 +247,7 @@ where
             });
         }
 
-        on_chunk(chunk_metadata)?;
+        on_chunk(chunk, chunk_metadata)?;
     }
 
     Ok(())

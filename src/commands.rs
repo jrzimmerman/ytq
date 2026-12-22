@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::{self, BufRead};
 
 use crate::db::{Db, RemovedVideo, SelectionOrder};
 use crate::models::{Action, Event, Mode, Video, VideoMeta};
@@ -9,16 +10,179 @@ use crate::{outln, output, paths, stats, store, youtube, youtube_api};
 use anyhow::{Context, Result, bail};
 use colored::Colorize;
 use jiff::{SignedDuration, Timestamp, ZonedDateTime, civil::Date, tz::TimeZone};
+use serde::Serialize;
 use unicode_width::UnicodeWidthStr;
 
 const SEARCH_DEFAULT_CAP: usize = 20;
 const PEEK_DEFAULT_CAP: usize = 1;
 
-pub fn add(input: &str) -> Result<()> {
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum AddStatus {
+    Added,
+    AlreadyQueued,
+    Invalid,
+}
+
+#[derive(Serialize)]
+struct AddResultJson<'a> {
+    input: &'a str,
+    id: Option<&'a str>,
+    url: Option<&'a str>,
+    added_at: Option<Timestamp>,
+    status: AddStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl<'a> AddResultJson<'a> {
+    fn ok(input: &'a str, video: &'a Video, status: AddStatus) -> Self {
+        Self {
+            input,
+            id: Some(&video.id),
+            url: Some(&video.url),
+            added_at: Some(video.added_at),
+            status,
+            error: None,
+        }
+    }
+
+    fn invalid(input: &'a str, error: String) -> Self {
+        Self {
+            input,
+            id: None,
+            url: None,
+            added_at: None,
+            status: AddStatus::Invalid,
+            error: Some(error),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct QueueItemJson<'a> {
+    id: &'a str,
+    url: &'a str,
+    added_at: Timestamp,
+    metadata: Option<&'a VideoMeta>,
+}
+
+#[derive(Serialize)]
+struct InfoPathsJson {
+    config: String,
+    database: String,
+    categories: String,
+    history: String,
+}
+
+#[derive(Serialize)]
+struct InfoCountsJson {
+    queue: usize,
+    metadata: usize,
+}
+
+#[derive(Serialize)]
+struct InfoConfigJson {
+    mode: Mode,
+    offline: bool,
+    api_key_set: bool,
+}
+
+#[derive(Serialize)]
+struct InfoJson {
+    paths: InfoPathsJson,
+    counts: InfoCountsJson,
+    config: InfoConfigJson,
+}
+
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum FetchOutcome {
+    Fetched,
+    Unavailable,
+    Kept,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+struct FetchResultJson {
+    id: String,
+    result: FetchOutcome,
+}
+
+struct ClassifiedFetchBatch {
+    results: Vec<FetchResultJson>,
+    tombstones: Vec<VideoMeta>,
+}
+
+fn write_json_line<T: Serialize>(value: &T) -> Result<()> {
+    let line = serde_json::to_string(value).context("failed to serialize JSON output")?;
+    outln!("{line}");
+    Ok(())
+}
+
+fn print_add_result(
+    input: &str,
+    video: &Video,
+    status: AddStatus,
+    json: bool,
+    show_fetch_hint: bool,
+) -> Result<()> {
+    if json {
+        write_json_line(&AddResultJson::ok(input, video, status))?;
+    } else if status == AddStatus::Added {
+        outln!("{} {}", "Added:".green(), video.id);
+        if show_fetch_hint {
+            outln!("  Run {} to get video metadata.", "`ytq fetch`".bold());
+        }
+    } else {
+        outln!("{} {input}", "Video already in queue:".yellow());
+    }
+    Ok(())
+}
+
+fn print_add_invalid(input: &str, error: String, json: bool) -> Result<()> {
+    if json {
+        write_json_line(&AddResultJson::invalid(input, error))?;
+    } else {
+        outln!("{} {input}: {error}", "Invalid:".red());
+    }
+    Ok(())
+}
+
+fn save_video(db: &Db, paths: &paths::AppPaths, id: &str) -> Result<(Video, AddStatus)> {
+    let video = Video {
+        id: id.to_string(),
+        url: youtube::build_canonical_url(id),
+        added_at: Timestamp::now(),
+    };
+
+    if db.add_video(&video)? {
+        let event = Event {
+            timestamp: Timestamp::now(),
+            action: Action::Queued,
+            video_id: id.to_string(),
+            time_in_queue_sec: None,
+        };
+        if let Err(error) = store::log_event(&paths.history_dir, &event) {
+            db.remove_video(id)
+                .context("failed to roll back queue insert after history write failed")?;
+            return Err(error);
+        }
+        Ok((video, AddStatus::Added))
+    } else {
+        let existing = db.get_video(id)?.unwrap_or(video);
+        Ok((existing, AddStatus::AlreadyQueued))
+    }
+}
+
+pub fn add(input: &str, json: bool) -> Result<()> {
+    if input == "-" {
+        return add_from_stdin(json);
+    }
+
     // Normalize input before opening the queue, so bad input fails without
     // creating database state.
     let id = youtube::extract_video_id(input)?;
-    let url = youtube::build_canonical_url(&id);
 
     let paths = paths::AppPaths::init()?;
     // Load config before the insert: a malformed config.json must fail the
@@ -26,35 +190,76 @@ pub fn add(input: &str) -> Result<()> {
     let cfg = store::load_config(&paths.config_file)?;
     let db = Db::open(&paths.db_file)?;
 
-    let video = Video {
-        id: id.clone(),
-        url,
-        added_at: Timestamp::now(),
-    };
+    let (video, status) = save_video(&db, &paths, &id)?;
+    print_add_result(input, &video, status, json, !cfg.offline)
+}
 
-    let added = db.add_video(&video)?;
+fn add_from_stdin(json: bool) -> Result<()> {
+    let paths = paths::AppPaths::init()?;
+    let cfg = store::load_config(&paths.config_file)?;
+    let db = Db::open(&paths.db_file)?;
 
-    if added {
-        let event = Event {
-            timestamp: Timestamp::now(),
-            action: Action::Queued,
-            video_id: id.clone(),
-            time_in_queue_sec: None,
+    let mut invalid_count = 0usize;
+    let mut added_any = false;
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut raw_line = Vec::new();
+    loop {
+        raw_line.clear();
+        let bytes_read = reader
+            .read_until(b'\n', &mut raw_line)
+            .context("failed to read stdin")?;
+        if bytes_read == 0 {
+            break;
+        }
+        if raw_line.ends_with(b"\n") {
+            raw_line.pop();
+        }
+        if raw_line.ends_with(b"\r") {
+            raw_line.pop();
+        }
+
+        // Read raw bytes so one non-UTF-8 line is reported as invalid instead
+        // of aborting the batch and dropping every later line.
+        let line = match std::str::from_utf8(&raw_line) {
+            Ok(line) => line,
+            Err(error) => {
+                invalid_count += 1;
+                let lossy = String::from_utf8_lossy(&raw_line);
+                print_add_invalid(lossy.trim(), format!("invalid UTF-8 input: {error}"), json)?;
+                continue;
+            }
         };
-        if let Err(error) = store::log_event(&paths.history_dir, &event) {
-            db.remove_video(&id)
-                .context("failed to roll back queue insert after history write failed")?;
-            return Err(error);
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
         }
 
-        outln!("{} {id}", "Added:".green());
+        let id = match youtube::extract_video_id(trimmed) {
+            Ok(id) => id,
+            Err(error) => {
+                invalid_count += 1;
+                print_add_invalid(trimmed, format!("{error:#}"), json)?;
+                continue;
+            }
+        };
 
-        // Hint about fetching metadata when online features are enabled
-        if !cfg.offline {
-            outln!("  Run {} to get video metadata.", "`ytq fetch`".bold());
+        // Write each result only after both the DB insert and history append succeed.
+        let (video, status) = save_video(&db, &paths, &id)?;
+        if status == AddStatus::Added {
+            added_any = true;
         }
-    } else {
-        outln!("{} {input}", "Video already in queue:".yellow());
+
+        print_add_result(trimmed, &video, status, json, false)?;
+    }
+
+    if !json && added_any && !cfg.offline {
+        outln!("  Run {} to get video metadata.", "`ytq fetch`".bold());
+    }
+
+    if invalid_count > 0 {
+        bail!("{invalid_count} invalid input(s)");
     }
 
     Ok(())
@@ -199,12 +404,25 @@ fn note_more_matches() {
     eprintln!("More matches available; use --limit N or --all.");
 }
 
-pub fn search(query: Option<&str>, selection: &SelectionArgs, count: &CountArgs) -> Result<()> {
+pub fn search(
+    query: Option<&str>,
+    selection: &SelectionArgs,
+    count: &CountArgs,
+    json: bool,
+) -> Result<()> {
     let paths = paths::AppPaths::init()?;
     let cfg = store::load_config(&paths.config_file)?;
     let db = Db::open(&paths.db_file)?;
     let selection = selection.resolve(query, || store::load_categories(&paths.categories_file))?;
     let cap = count.cap(Some(SEARCH_DEFAULT_CAP));
+    if json {
+        let videos = db.select_videos(&selection, selection_order(cfg.mode), cap)?;
+        if videos.is_empty() {
+            return Ok(());
+        }
+        let metadata = db.load_metadata_for(&videos)?;
+        return print_list_json(&videos, &metadata);
+    }
     let (videos, truncated) = select_capped(&db, &selection, selection_order(cfg.mode), cap)?;
     if videos.is_empty() {
         print_no_matches(&db)?;
@@ -223,7 +441,7 @@ pub fn search(query: Option<&str>, selection: &SelectionArgs, count: &CountArgs)
     Ok(())
 }
 
-pub fn list(selection: &SelectionArgs, count: &CountArgs) -> Result<()> {
+pub fn list(selection: &SelectionArgs, count: &CountArgs, json: bool) -> Result<()> {
     let paths = paths::AppPaths::init()?;
     let cfg = store::load_config(&paths.config_file)?;
     let db = Db::open(&paths.db_file)?;
@@ -231,6 +449,15 @@ pub fn list(selection: &SelectionArgs, count: &CountArgs) -> Result<()> {
     let has_constraints = selection.has_constraints();
     let selection = selection.resolve(None, || store::load_categories(&paths.categories_file))?;
     // Always oldest first: `list` is the inventory, `peek` is what plays next.
+    if json {
+        let queue = db.select_videos(&selection, SelectionOrder::Queue, count.cap(None))?;
+        if queue.is_empty() {
+            return Ok(());
+        }
+        let metadata = db.load_metadata_for(&queue)?;
+        return print_list_json(&queue, &metadata);
+    }
+
     let mut queue = db.select_videos(&selection, SelectionOrder::Queue, None)?;
     if queue.is_empty() {
         print_no_matches(&db)?;
@@ -251,6 +478,19 @@ pub fn list(selection: &SelectionArgs, count: &CountArgs) -> Result<()> {
     print_list_enriched(&queue, &metadata, !cfg.offline);
     if queue.len() < matched {
         note_more_matches();
+    }
+    Ok(())
+}
+
+fn print_list_json(queue: &[Video], metadata: &HashMap<String, VideoMeta>) -> Result<()> {
+    for video in queue {
+        let row = QueueItemJson {
+            id: &video.id,
+            url: &video.url,
+            added_at: video.added_at,
+            metadata: metadata.get(&video.id),
+        };
+        write_json_line(&row)?;
     }
     Ok(())
 }
@@ -371,7 +611,12 @@ fn table_cell(s: &str, width: usize) -> String {
     text
 }
 
-pub fn peek(n: Option<usize>, selection: &SelectionArgs, count: &CountArgs) -> Result<()> {
+pub fn peek(
+    n: Option<usize>,
+    selection: &SelectionArgs,
+    count: &CountArgs,
+    json: bool,
+) -> Result<()> {
     let paths = paths::AppPaths::init()?;
     let cfg = store::load_config(&paths.config_file)?;
     let db = Db::open(&paths.db_file)?;
@@ -379,6 +624,15 @@ pub fn peek(n: Option<usize>, selection: &SelectionArgs, count: &CountArgs) -> R
     let has_constraints = selection.has_constraints();
     let selection = selection.resolve(None, || store::load_categories(&paths.categories_file))?;
     let cap = count.cap(Some(n.unwrap_or(PEEK_DEFAULT_CAP)));
+    if json {
+        let slice = db.select_videos(&selection, selection_order(cfg.mode), cap)?;
+        if slice.is_empty() {
+            return Ok(());
+        }
+        let metadata = db.load_metadata_for(&slice)?;
+        return print_list_json(&slice, &metadata);
+    }
+
     let (slice, truncated) = select_capped(&db, &selection, selection_order(cfg.mode), cap)?;
     if slice.is_empty() {
         print_no_matches(&db)?;
@@ -539,9 +793,31 @@ pub fn config(key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn info() -> Result<()> {
+pub fn info(json: bool) -> Result<()> {
     let paths = paths::AppPaths::init()?;
     let db = Db::open(&paths.db_file)?;
+
+    if json {
+        let cfg = store::load_config(&paths.config_file)?;
+        let payload = InfoJson {
+            paths: InfoPathsJson {
+                config: paths.config_file.to_string_lossy().into_owned(),
+                database: paths.db_file.to_string_lossy().into_owned(),
+                categories: paths.categories_file.to_string_lossy().into_owned(),
+                history: paths.history_dir.to_string_lossy().into_owned(),
+            },
+            counts: InfoCountsJson {
+                queue: db.queue_len()?,
+                metadata: db.metadata_len()?,
+            },
+            config: InfoConfigJson {
+                mode: cfg.mode,
+                offline: cfg.offline,
+                api_key_set: cfg.effective_api_key().is_some(),
+            },
+        };
+        return write_json_line(&payload);
+    }
 
     outln!("{}", "Data Paths".bold());
     outln!("---------------");
@@ -562,6 +838,93 @@ pub fn info() -> Result<()> {
 /// not one per run.
 const RETRY_ZERO_DURATION_AFTER: SignedDuration = SignedDuration::from_hours(24);
 
+pub fn history(json: bool) -> Result<()> {
+    let paths = paths::AppPaths::init()?;
+    let events = store::stream_history_strict(&paths.history_dir)?;
+
+    if json {
+        for event in &events {
+            write_json_line(event)?;
+        }
+        return Ok(());
+    }
+
+    if events.is_empty() {
+        outln!("{}", "No history events.".yellow());
+        return Ok(());
+    }
+
+    let zone = TimeZone::system();
+    for event in &events {
+        let ts = zone
+            .to_datetime(event.timestamp)
+            .strftime("%Y-%m-%d %H:%M")
+            .to_string();
+        let action = match event.action {
+            Action::Queued => "Queued",
+            Action::Watched => "Watched",
+            Action::Skipped => "Skipped",
+        };
+        outln!("{ts}  {action:<7}  {}", event.video_id);
+    }
+
+    Ok(())
+}
+
+/// Classifies each requested ID in one YouTube API response batch.
+///
+/// IDs returned by the API are `Fetched`. Missing IDs preserve existing good
+/// metadata as `Kept` so a transient API omission during `--force` never
+/// destroys cached details; otherwise they become `Unavailable` tombstones so
+/// future runs skip them.
+fn classify_fetch_batch(
+    requested: &[String],
+    returned: &[VideoMeta],
+    existing: &HashMap<String, VideoMeta>,
+    now: Timestamp,
+) -> ClassifiedFetchBatch {
+    let returned_ids: HashSet<&str> = returned.iter().map(|m| m.id.as_str()).collect();
+    let mut results = Vec::with_capacity(requested.len());
+    let mut tombstones = Vec::new();
+
+    for id in requested {
+        if returned_ids.contains(id.as_str()) {
+            results.push(FetchResultJson {
+                id: id.clone(),
+                result: FetchOutcome::Fetched,
+            });
+        } else if existing.get(id).is_some_and(|m| !m.unavailable) {
+            results.push(FetchResultJson {
+                id: id.clone(),
+                result: FetchOutcome::Kept,
+            });
+        } else {
+            tombstones.push(VideoMeta {
+                id: id.clone(),
+                title: String::new(),
+                channel: String::new(),
+                channel_id: String::new(),
+                duration: String::new(),
+                duration_seconds: 0,
+                published_at: now,
+                category_id: String::new(),
+                tags: vec![],
+                fetched_at: now,
+                unavailable: true,
+            });
+            results.push(FetchResultJson {
+                id: id.clone(),
+                result: FetchOutcome::Unavailable,
+            });
+        }
+    }
+
+    ClassifiedFetchBatch {
+        results,
+        tombstones,
+    }
+}
+
 pub fn fetch(
     target: Option<&str>,
     queue_flag: bool,
@@ -569,6 +932,7 @@ pub fn fetch(
     limit: Option<usize>,
     force: bool,
     refresh_categories: bool,
+    json: bool,
 ) -> Result<()> {
     let paths = paths::AppPaths::init()?;
     let cfg = store::load_config(&paths.config_file)?;
@@ -655,105 +1019,98 @@ pub fn fetch(
     }
 
     if ids_to_fetch.is_empty() {
-        outln!("{}", "All metadata is up to date.".green());
+        if !json {
+            outln!("{}", "All metadata is up to date.".green());
+        }
         return Ok(());
     }
 
-    outln!("Fetching metadata for {} video(s)...", ids_to_fetch.len());
+    if !json {
+        outln!("Fetching metadata for {} video(s)...", ids_to_fetch.len());
+    }
 
-    // Persist each API batch as it arrives. A large backlog takes hundreds of
-    // requests, so a failure partway through must keep the work already done.
-    let mut fetched: Vec<VideoMeta> = Vec::new();
-    let fetch_result =
-        youtube_api::fetch_video_metadata(&ids_to_fetch, &api_key, |chunk: Vec<VideoMeta>| {
-            db.upsert_metadata_batch(&chunk)?;
-            fetched.extend(chunk);
+    // Persist and report each API batch as it arrives. A large backlog takes
+    // hundreds of requests, so a failure partway through keeps the batches
+    // already saved and never tombstones IDs that were never requested.
+    let mut all_results: Vec<FetchResultJson> = Vec::new();
+    let fetch_result = youtube_api::fetch_video_metadata(
+        &ids_to_fetch,
+        &api_key,
+        |requested_chunk: &[String], returned_chunk: Vec<VideoMeta>| {
+            let classified = classify_fetch_batch(
+                requested_chunk,
+                &returned_chunk,
+                &metadata,
+                Timestamp::now(),
+            );
+            let mut to_upsert = returned_chunk;
+            to_upsert.extend(classified.tombstones);
+            if !to_upsert.is_empty() {
+                db.upsert_metadata_batch(&to_upsert)?;
+            }
+
+            if json {
+                for item in &classified.results {
+                    write_json_line(item)?;
+                }
+            }
+            all_results.extend(classified.results);
             Ok(())
-        });
+        },
+    );
 
-    let count = fetched.len();
+    let total_fetched = all_results
+        .iter()
+        .filter(|r| r.result == FetchOutcome::Fetched)
+        .count();
 
     if let Err(error) = fetch_result {
-        // Don't tombstone: IDs we never reached are not known-missing.
-        if count > 0 {
+        if !json && total_fetched > 0 {
             outln!(
-                "{} Saved metadata for {count} video(s) before the failure.",
+                "{} Saved metadata for {total_fetched} video(s) before the failure.",
                 "Note:".yellow()
             );
         }
         return Err(error);
     }
 
-    // Identify which IDs were not returned by the API
-    let fetched_ids: std::collections::HashSet<&str> =
-        fetched.iter().map(|m| m.id.as_str()).collect();
-    let missing_ids: Vec<&str> = ids_to_fetch
-        .iter()
-        .filter(|id| !fetched_ids.contains(id.as_str()))
-        .map(|id| id.as_str())
-        .collect();
+    if !json {
+        let newly_tombstoned_ids: Vec<&str> = all_results
+            .iter()
+            .filter(|r| r.result == FetchOutcome::Unavailable)
+            .map(|r| r.id.as_str())
+            .collect();
+        let preserved_ids: Vec<&str> = all_results
+            .iter()
+            .filter(|r| r.result == FetchOutcome::Kept)
+            .map(|r| r.id.as_str())
+            .collect();
 
-    // For IDs the API didn't return, decide whether to tombstone or preserve
-    // existing data:
-    //   - If we already have GOOD metadata (unavailable=false), keep it. This
-    //     is critical for --force refetches: a transient API failure should
-    //     never destroy known-good metadata.
-    //   - Otherwise (no existing row, or existing row is itself a tombstone),
-    //     write/refresh a tombstone so we don't keep retrying on every run.
-    // Fetched rows are already persisted above; only tombstones remain.
-    let mut upsert_batch: Vec<VideoMeta> = Vec::new();
-    let now = Timestamp::now();
-    let mut preserved_ids: Vec<&str> = Vec::new();
-    let mut newly_tombstoned_ids: Vec<&str> = Vec::new();
-    for id in &missing_ids {
-        match metadata.get(*id) {
-            Some(existing) if !existing.unavailable => {
-                preserved_ids.push(id);
-            }
-            _ => {
-                newly_tombstoned_ids.push(id);
-                upsert_batch.push(VideoMeta {
-                    id: id.to_string(),
-                    title: String::new(),
-                    channel: String::new(),
-                    channel_id: String::new(),
-                    duration: String::new(),
-                    duration_seconds: 0,
-                    published_at: now,
-                    category_id: String::new(),
-                    tags: vec![],
-                    fetched_at: now,
-                    unavailable: true,
-                });
+        outln!(
+            "{} Fetched metadata for {total_fetched} video(s).",
+            "Done.".green()
+        );
+
+        if !newly_tombstoned_ids.is_empty() {
+            outln!(
+                "{} {} video(s) returned no metadata (may be private, age-restricted, or deleted):",
+                "Note:".yellow(),
+                newly_tombstoned_ids.len()
+            );
+            for id in &newly_tombstoned_ids {
+                outln!("  - {id}");
             }
         }
-    }
 
-    if !upsert_batch.is_empty() {
-        db.upsert_metadata_batch(&upsert_batch)?;
-    }
-
-    outln!("{} Fetched metadata for {count} video(s).", "Done.".green());
-
-    if !newly_tombstoned_ids.is_empty() {
-        outln!(
-            "{} {} video(s) returned no metadata (may be private, age-restricted, or deleted):",
-            "Note:".yellow(),
-            newly_tombstoned_ids.len()
-        );
-        for id in &newly_tombstoned_ids {
-            outln!("  - {id}");
-        }
-    }
-
-    if !preserved_ids.is_empty() {
-        outln!(
-            "{} {} video(s) returned no metadata this time; keeping existing metadata:",
-            "Note:".yellow(),
-            preserved_ids.len()
-        );
-        for id in &preserved_ids {
-            outln!("  - {id}");
+        if !preserved_ids.is_empty() {
+            outln!(
+                "{} {} video(s) returned no metadata this time; keeping existing metadata:",
+                "Note:".yellow(),
+                preserved_ids.len()
+            );
+            for id in &preserved_ids {
+                outln!("  - {id}");
+            }
         }
     }
 
@@ -801,4 +1158,100 @@ pub fn random(selection: &SelectionArgs) -> Result<()> {
     open_and_record_watch(&db, &paths, removed)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_meta(id: &str, unavailable: bool) -> VideoMeta {
+        let now = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
+        VideoMeta {
+            id: id.to_string(),
+            title: if unavailable {
+                String::new()
+            } else {
+                format!("Title {id}")
+            },
+            channel: if unavailable {
+                String::new()
+            } else {
+                "Channel".to_string()
+            },
+            channel_id: String::new(),
+            duration: String::new(),
+            duration_seconds: if unavailable { 0 } else { 120 },
+            published_at: now,
+            category_id: String::new(),
+            tags: vec![],
+            fetched_at: now,
+            unavailable,
+        }
+    }
+
+    #[test]
+    fn classify_fetch_batch_separates_fetched_unavailable_and_kept() {
+        let now = "2026-06-01T00:00:00Z".parse::<Timestamp>().unwrap();
+        let requested = vec![
+            "aaaaaaaaaa1".to_string(),
+            "bbbbbbbbbb2".to_string(),
+            "cccccccccc3".to_string(),
+            "dddddddddd4".to_string(),
+        ];
+        let returned = vec![sample_meta("aaaaaaaaaa1", false)];
+        let mut existing = HashMap::new();
+        existing.insert("bbbbbbbbbb2".to_string(), sample_meta("bbbbbbbbbb2", false));
+        existing.insert("cccccccccc3".to_string(), sample_meta("cccccccccc3", true));
+
+        let classified = classify_fetch_batch(&requested, &returned, &existing, now);
+
+        let tombstone_ids: Vec<&str> = classified
+            .tombstones
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(tombstone_ids, vec!["cccccccccc3", "dddddddddd4"]);
+        assert!(
+            classified
+                .tombstones
+                .iter()
+                .all(|m| m.unavailable && m.fetched_at == now)
+        );
+        assert_eq!(
+            classified.results,
+            vec![
+                FetchResultJson {
+                    id: "aaaaaaaaaa1".to_string(),
+                    result: FetchOutcome::Fetched,
+                },
+                FetchResultJson {
+                    id: "bbbbbbbbbb2".to_string(),
+                    result: FetchOutcome::Kept,
+                },
+                FetchResultJson {
+                    id: "cccccccccc3".to_string(),
+                    result: FetchOutcome::Unavailable,
+                },
+                FetchResultJson {
+                    id: "dddddddddd4".to_string(),
+                    result: FetchOutcome::Unavailable,
+                },
+            ]
+        );
+
+        let lines: Vec<String> = classified
+            .results
+            .iter()
+            .map(|r| serde_json::to_string(r).unwrap())
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                r#"{"id":"aaaaaaaaaa1","result":"fetched"}"#,
+                r#"{"id":"bbbbbbbbbb2","result":"kept"}"#,
+                r#"{"id":"cccccccccc3","result":"unavailable"}"#,
+                r#"{"id":"dddddddddd4","result":"unavailable"}"#,
+            ]
+        );
+    }
 }
