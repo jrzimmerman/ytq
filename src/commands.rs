@@ -8,7 +8,7 @@ use crate::{outln, output, paths, stats, store, youtube, youtube_api};
 
 use anyhow::{Context, Result, bail};
 use colored::Colorize;
-use jiff::{Timestamp, ZonedDateTime, civil::Date, tz::TimeZone};
+use jiff::{SignedDuration, Timestamp, ZonedDateTime, civil::Date, tz::TimeZone};
 use unicode_width::UnicodeWidthStr;
 
 const SEARCH_DEFAULT_CAP: usize = 20;
@@ -555,6 +555,13 @@ pub fn info() -> Result<()> {
     Ok(())
 }
 
+/// How long plain `ytq fetch` waits before looking up a 0-second video again.
+/// YouTube reports live and upcoming videos as P0D or PT0S and gives the real
+/// duration once the stream ends. A lookup that returns 0 again updates
+/// `fetched_at`, so a permanent zero (a 24/7 stream) costs one lookup a day,
+/// not one per run.
+const RETRY_ZERO_DURATION_AFTER: SignedDuration = SignedDuration::from_hours(24);
+
 pub fn fetch(
     target: Option<&str>,
     queue_flag: bool,
@@ -623,13 +630,14 @@ pub fn fetch(
     // Also skip unavailable (tombstone) entries unless --force is passed.
     // Targeted fetches (explicit IDs) always bypass the diff.
     if !is_targeted {
+        let retry_zero_before = Timestamp::now() - RETRY_ZERO_DURATION_AFTER;
         ids_to_fetch.retain(|id| {
             match metadata.get(id) {
                 None => true,                              // not in metadata, fetch it
                 Some(m) if m.unavailable && force => true, // tombstone + --force, retry
                 Some(m) if m.unavailable => false,         // tombstone, skip
                 Some(_) if force => true,                  // has metadata + --force, re-fetch
-                Some(_) => false,                          // has metadata, skip
+                Some(m) => m.duration_seconds == 0 && m.fetched_at < retry_zero_before,
             }
         });
     }

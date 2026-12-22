@@ -238,6 +238,8 @@ ytq fetch --history
 ytq fetch --refresh-categories
 ```
 
+Plain `ytq fetch` also looks up a video again when its cached duration is 0 seconds and its last lookup is more than a day old. YouTube reports live and upcoming videos as 0 seconds until the stream ends. If a lookup returns nothing for a video, its cached metadata is kept.
+
 Metadata is stored in the `metadata` table inside `ytq.db`, keeping reads indexed and writes fast. Video categories are cached in `categories.json` and only fetched on first run (or with `--refresh-categories`).
 
 When cached metadata is available, `list`, `peek`, and `search` show enriched output with video titles, channels, and durations, even in offline mode:
