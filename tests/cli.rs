@@ -1817,3 +1817,67 @@ fn stored_day_durations_are_corrected_without_network() {
         ]
     );
 }
+
+// Plain fetch retries a 0-second video (live or upcoming when fetched) once its
+// last lookup is a day old, and leaves a fresh zero and a real duration alone.
+// A dead proxy stops the run at the first request, so the stored row must
+// survive the failed lookup untouched.
+#[test]
+fn fetch_retries_zero_durations_after_a_day_and_keeps_them_on_failure() {
+    let env = TestEnv::new("fetch-zero-retry");
+    for id in ["stalezero01", "freshzero01", "realdurat01"] {
+        env.ok(&["add", id]);
+    }
+    let day_and_a_bit_ago = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(25);
+    let hour_ago = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1);
+    insert_stored_duration(
+        &env,
+        "stalezero01",
+        "P0D",
+        0,
+        &day_and_a_bit_ago.to_string(),
+    );
+    insert_stored_duration(&env, "freshzero01", "PT0S", 0, &hour_ago.to_string());
+    insert_stored_duration(
+        &env,
+        "realdurat01",
+        "PT3M33S",
+        213,
+        &day_and_a_bit_ago.to_string(),
+    );
+    fs::write(env.data_dir().join("categories.json"), r#"{"20":"Gaming"}"#).unwrap();
+    env.ok(&["config", "offline", "false"]);
+
+    let output = env
+        .command()
+        .arg("fetch")
+        .env("YOUTUBE_DATA_API_KEY", "test-key")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("ALL_PROXY", "http://127.0.0.1:1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("Fetching metadata for 1 video(s)"),
+        "{stdout}"
+    );
+    assert!(stderr.contains("Fetching 1-1 of 1"), "{stderr}");
+    assert!(
+        stderr.contains("failed to reach YouTube Data API"),
+        "{stderr}"
+    );
+
+    let db = rusqlite::Connection::open(env.data_dir().join("ytq.db")).unwrap();
+    let (title, duration, fetched_at, unavailable): (String, String, String, i64) = db
+        .query_row(
+            "SELECT title, duration, fetched_at, unavailable FROM metadata WHERE id = 'stalezero01'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(title, "title-stalezero01");
+    assert_eq!(duration, "P0D");
+    assert_eq!(fetched_at, day_and_a_bit_ago.to_string());
+    assert_eq!(unavailable, 0);
+}
