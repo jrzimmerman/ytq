@@ -9,20 +9,27 @@ use std::io::{self, ErrorKind, Write};
 /// `println!` machinery turns that into a panic message on stderr. Exiting
 /// quietly matches what every other command-line tool does in that situation.
 pub fn write_line(args: Arguments<'_>) {
+    if let Err(error) = try_write_line(args) {
+        exit_on_write_error(error);
+    }
+}
+
+/// Writes a line to stdout and returns any failure, for callers that must undo
+/// work before exiting through [`exit_on_write_error`].
+pub fn try_write_line(args: Arguments<'_>) -> io::Result<()> {
     let stdout = io::stdout();
     let mut handle = stdout.lock();
-
-    let result = handle
+    handle
         .write_fmt(args)
-        .and_then(|()| handle.write_all(b"\n"));
+        .and_then(|()| handle.write_all(b"\n"))
+}
 
-    if let Err(error) = result {
-        if error.kind() == ErrorKind::BrokenPipe {
-            std::process::exit(0);
-        }
-        eprintln!("error: failed writing to stdout: {error}");
-        std::process::exit(1);
+pub fn exit_on_write_error(error: io::Error) -> ! {
+    if error.kind() == ErrorKind::BrokenPipe {
+        std::process::exit(0);
     }
+    eprintln!("error: failed writing to stdout: {error}");
+    std::process::exit(1);
 }
 
 /// Drop-in replacement for `println!` that does not panic on a broken pipe.

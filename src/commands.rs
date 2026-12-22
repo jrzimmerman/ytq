@@ -4,7 +4,7 @@ use crate::db::{Db, RemovedVideo, SelectionOrder};
 use crate::models::{Action, Event, Mode, Video, VideoMeta};
 use crate::selection::{CountArgs, Selection, SelectionArgs};
 use crate::stats::DateRange;
-use crate::{outln, paths, stats, store, youtube, youtube_api};
+use crate::{outln, output, paths, stats, store, youtube, youtube_api};
 
 use anyhow::{Context, Result, bail};
 use colored::Colorize;
@@ -98,7 +98,14 @@ fn open_and_record_watch(db: &Db, paths: &paths::AppPaths, removed: RemovedVideo
         time_in_queue_sec: Some(sec_in_queue),
     };
 
-    outln!("{} {}", "Opening:".blue(), video.url);
+    // The row is already out of the queue. `outln!` would exit on a closed
+    // stdout and drop it without opening or logging, so put it back first.
+    if let Err(error) = output::try_write_line(format_args!("{} {}", "Opening:".blue(), video.url))
+    {
+        db.restore_video(&removed)
+            .context("failed to restore video after writing to stdout failed")?;
+        output::exit_on_write_error(error);
+    }
     if let Err(error) = open::that(&video.url) {
         db.restore_video(&removed)
             .context("failed to restore video after browser launch failed")?;

@@ -83,6 +83,9 @@ Let `cargo fmt` handle intra-group ordering.
 - Use `outln!` (from `src/output.rs`), never `println!`, for anything written to stdout.
   `println!` panics with "failed printing to stdout" when the reader closes the pipe,
   which happens for something as ordinary as `ytq list | head`. `outln!` exits quietly instead.
+- `outln!` exits the process, so never call it between a queue change and the work that
+  completes it. Use `output::try_write_line`, undo the change on error, then call
+  `output::exit_on_write_error`, as `open_and_record_watch` does.
 - Keep stdout for data the user asked for and `eprintln!` for warnings and progress,
   so `ytq list > file` stays clean and pipelines keep working.
 
