@@ -21,6 +21,9 @@ static HTTP_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
     ureq::Agent::config_builder()
         .https_only(true)
         .timeout_global(Some(HTTP_TIMEOUT))
+        // Error statuses come back as responses so their JSON body can be read:
+        // a 403 can mean an exhausted quota or a bad key, and only the body says which.
+        .http_status_as_error(false)
         .user_agent(concat!("ytq/", env!("CARGO_PKG_VERSION")))
         .build()
         .into()
@@ -65,6 +68,65 @@ pub fn format_duration(seconds: u64) -> String {
     }
 }
 
+/// Returns an error naming the cause when `response` is not a success.
+fn check_status(response: &mut ureq::http::Response<ureq::Body>, api: &str) -> Result<()> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    // An unreadable body still leaves the status code to report.
+    let body = response.body_mut().read_to_string().unwrap_or_default();
+    bail!("{}", api_error_message(api, status.as_u16(), &body))
+}
+
+/// Builds the message for a failed API call from its status and Google's JSON
+/// error body (`error.errors[].reason`, `error.details[].reason`,
+/// `error.status`, `error.message`).
+fn api_error_message(api: &str, status: u16, body: &str) -> String {
+    let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let error = &parsed["error"];
+    let reasons: Vec<&str> = ["errors", "details"]
+        .iter()
+        .filter_map(|field| error[*field].as_array())
+        .flatten()
+        .filter_map(|entry| entry["reason"].as_str())
+        .chain(error["status"].as_str())
+        .collect();
+    let has = |names: &[&str]| reasons.iter().any(|reason| names.contains(reason));
+
+    if has(&["quotaExceeded", "dailyLimitExceeded", "RESOURCE_EXHAUSTED"]) {
+        format!(
+            "{api} quota is exhausted. It resets at midnight Pacific Time; \
+             try again after that."
+        )
+    } else if has(&[
+        "rateLimitExceeded",
+        "userRateLimitExceeded",
+        "RATE_LIMIT_EXCEEDED",
+    ]) {
+        format!("{api} rate limit exceeded. Wait a minute and try again.")
+    } else if has(&[
+        "keyInvalid",
+        "keyExpired",
+        "API_KEY_INVALID",
+        "accessNotConfigured",
+        "SERVICE_DISABLED",
+        "forbidden",
+        "PERMISSION_DENIED",
+    ]) || reasons.iter().any(|reason| reason.starts_with("API_KEY_"))
+    {
+        format!(
+            "{api} returned HTTP {status}. Check your API key \
+             and ensure the YouTube Data API v3 is enabled."
+        )
+    } else {
+        match error["message"].as_str() {
+            Some(message) => format!("{api} returned HTTP {status}: {message}"),
+            None => format!("{api} returned HTTP {status}"),
+        }
+    }
+}
+
 /// Fetches metadata for a batch of video IDs from the YouTube Data API v3.
 /// IDs are automatically chunked into batches of 50 (API limit).
 /// Videos that are deleted/private/unavailable are silently skipped.
@@ -94,22 +156,8 @@ where
             .query("id", &id_param)
             .query("key", api_key);
 
-        // ureq 3.x returns Err for non-2xx status codes.
-        let mut response = match request.call() {
-            Ok(resp) => resp,
-            Err(ureq::Error::StatusCode(403)) => {
-                bail!(
-                    "YouTube API returned 403 Forbidden. Check your API key \
-                     and ensure the YouTube Data API v3 is enabled."
-                );
-            }
-            Err(ureq::Error::StatusCode(code)) => {
-                bail!("YouTube API returned HTTP {code}");
-            }
-            Err(e) => {
-                return Err(anyhow::anyhow!(e).context("failed to reach YouTube Data API"));
-            }
-        };
+        let mut response = request.call().context("failed to reach YouTube Data API")?;
+        check_status(&mut response, "YouTube API")?;
 
         let body: Value = response
             .body_mut()
@@ -208,15 +256,10 @@ pub fn fetch_categories(api_key: &str) -> Result<HashMap<String, String>> {
         .query("regionCode", "US")
         .query("key", api_key);
 
-    let mut response = match request.call() {
-        Ok(resp) => resp,
-        Err(ureq::Error::StatusCode(code)) => {
-            bail!("YouTube Categories API returned HTTP {code}");
-        }
-        Err(e) => {
-            return Err(anyhow::anyhow!(e).context("failed to reach YouTube Categories API"));
-        }
-    };
+    let mut response = request
+        .call()
+        .context("failed to reach YouTube Categories API")?;
+    check_status(&mut response, "YouTube Categories API")?;
 
     let body: Value = response
         .body_mut()
@@ -288,6 +331,61 @@ mod tests {
         assert_eq!(parse_iso8601_duration("PT"), None);
         assert_eq!(parse_iso8601_duration("P1D"), None);
         assert_eq!(parse_iso8601_duration("PT18446744073709551615H"), None);
+    }
+
+    // A quota 403 must not be reported as a key problem; only key errors say to
+    // check the key. Bodies below are real answers from the videos endpoint, or
+    // the shape YouTube documents where an account is needed to provoke one.
+    const KEY_HINT: &str = "Check your API key";
+
+    #[test]
+    fn api_error_quota_exhausted_is_not_a_key_error() {
+        // Documented quotaExceeded answer (developers.google.com/youtube/v3/docs/errors).
+        let body = r#"{"error":{"code":403,"message":"The request cannot be completed because you have exceeded your <a href=\"/youtube/v3/getting-started#quota\">quota</a>.","errors":[{"message":"The request cannot be completed because you have exceeded your <a href=\"/youtube/v3/getting-started#quota\">quota</a>.","domain":"youtube.quota","reason":"quotaExceeded"}]}}"#;
+        assert_eq!(
+            api_error_message("YouTube API", 403, body),
+            "YouTube API quota is exhausted. It resets at midnight Pacific Time; try again after that."
+        );
+    }
+
+    #[test]
+    fn api_error_rate_limit_is_not_a_key_error() {
+        let body = r#"{"error":{"code":403,"message":"The request rate limit has been exceeded.","errors":[{"message":"The request rate limit has been exceeded.","domain":"usageLimits","reason":"rateLimitExceeded"}]}}"#;
+        assert_eq!(
+            api_error_message("YouTube API", 403, body),
+            "YouTube API rate limit exceeded. Wait a minute and try again."
+        );
+    }
+
+    #[test]
+    fn api_error_invalid_key_says_to_check_the_key() {
+        // Recorded from the videos endpoint with a made-up key.
+        let body = r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","errors":[{"message":"API key not valid. Please pass a valid API key.","domain":"global","reason":"badRequest"}],"status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID","domain":"googleapis.com","metadata":{"service":"youtube.googleapis.com"}},{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","locale":"en-US","message":"API key not valid. Please pass a valid API key."}]}}"#;
+        assert_eq!(
+            api_error_message("YouTube API", 400, body),
+            "YouTube API returned HTTP 400. Check your API key and ensure the YouTube Data API v3 is enabled."
+        );
+    }
+
+    #[test]
+    fn api_error_permission_denied_says_to_check_the_key() {
+        // Recorded from the videos endpoint with no key.
+        let body = r#"{"error":{"code":403,"message":"Permission denied on the service.","errors":[{"message":"Permission denied on the service.","domain":"global","reason":"forbidden"}],"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_DENIED","domain":"googleapis.com","metadata":{"service":"youtube.googleapis.com"}}]}}"#;
+        assert_eq!(
+            api_error_message("YouTube API", 403, body),
+            "YouTube API returned HTTP 403. Check your API key and ensure the YouTube Data API v3 is enabled."
+        );
+    }
+
+    #[test]
+    fn api_error_other_failures_show_googles_message_without_the_key_hint() {
+        let body = r#"{"error":{"code":500,"message":"Backend Error","errors":[{"message":"Backend Error","domain":"global","reason":"backendError"}]}}"#;
+        let message = api_error_message("YouTube API", 500, body);
+        assert_eq!(message, "YouTube API returned HTTP 500: Backend Error");
+        assert!(!message.contains(KEY_HINT));
+
+        let message = api_error_message("YouTube API", 403, "<html>Forbidden</html>");
+        assert_eq!(message, "YouTube API returned HTTP 403");
     }
 
     #[test]
