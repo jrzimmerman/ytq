@@ -58,12 +58,6 @@ impl CountArgs {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct SourceFilter {
-    pub names: Vec<String>,
-    pub include_unknown: bool,
-}
-
 #[derive(Debug, Default)]
 pub struct Selection {
     pub query: Option<String>,
@@ -71,7 +65,8 @@ pub struct Selection {
     pub channel: Option<String>,
     pub max_duration: Option<i64>,
     pub min_duration: Option<i64>,
-    pub sources: Option<SourceFilter>,
+    /// JSON array of validated source names (may include `"unknown"`).
+    pub sources: Option<String>,
 }
 
 impl SelectionArgs {
@@ -137,24 +132,24 @@ pub fn parse_source_filter(value: &str) -> Result<String, String> {
 fn resolve_sources(
     raw: &[String],
     load_sources: impl FnOnce() -> Result<Vec<String>>,
-) -> Result<Option<SourceFilter>> {
+) -> Result<Option<String>> {
     if raw.is_empty() {
         return Ok(None);
     }
 
-    let mut include_unknown = false;
     let mut names = Vec::new();
     for item in raw {
-        if item == UNKNOWN_SOURCE {
-            include_unknown = true;
-        } else if !names.contains(item) {
+        if !names.contains(item) {
             names.push(item.clone());
         }
     }
 
-    if !names.is_empty() {
+    if names.iter().any(|name| name != UNKNOWN_SOURCE) {
         let recorded = load_sources()?;
         for name in &names {
+            if name == UNKNOWN_SOURCE {
+                continue;
+            }
             if !recorded.iter().any(|r| r == name) {
                 if recorded.is_empty() {
                     bail!(
@@ -169,10 +164,7 @@ fn resolve_sources(
         }
     }
 
-    Ok(Some(SourceFilter {
-        names,
-        include_unknown,
-    }))
+    Ok(Some(serde_json::to_string(&names)?))
 }
 
 /// Normalizes free-text matching input, which is always compared lowercase.
@@ -430,11 +422,9 @@ mod tests {
             unknown_only
                 .resolve(None, no_categories, unreachable_sources)
                 .unwrap()
-                .sources,
-            Some(SourceFilter {
-                names: vec![],
-                include_unknown: true,
-            })
+                .sources
+                .as_deref(),
+            Some(r#"["unknown"]"#)
         );
 
         let recorded = || Ok(vec!["channel".into(), "tabs".into()]);
@@ -446,11 +436,9 @@ mod tests {
             mixed
                 .resolve(None, no_categories, recorded)
                 .unwrap()
-                .sources,
-            Some(SourceFilter {
-                names: vec!["tabs".into()],
-                include_unknown: true,
-            })
+                .sources
+                .as_deref(),
+            Some(r#"["tabs","unknown"]"#)
         );
 
         let typo = SelectionArgs {

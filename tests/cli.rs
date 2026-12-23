@@ -2617,17 +2617,55 @@ fn source_filter_reports_unrecorded_names_with_recorded_list() {
     );
 }
 
+#[test]
+fn add_rolls_back_new_source_on_history_failure_but_keeps_earlier_source() {
+    let env = TestEnv::new("add-source-rollback");
+
+    // Record an earlier source for `earlier0001`, then remove it from the queue.
+    env.ok(&["add", "--source", "tabs", "earlier0001"]);
+    env.ok(&["remove", "earlier0001"]);
+
+    // Block the current UTC monthly history file by replacing it with a directory.
+    let now = jiff::tz::TimeZone::UTC
+        .to_datetime(jiff::Timestamp::now())
+        .date();
+    let history_file =
+        env.data_dir()
+            .join("history")
+            .join(format!("{}-{:02}.jsonl", now.year(), now.month()));
+    let _ = fs::remove_file(&history_file);
+    fs::create_dir_all(&history_file).unwrap();
+
+    // A brand-new video whose history write fails must roll back both queue and video_source.
+    let err_new = env.err(&["add", "--source", "channel", "brandnew001"]);
+    assert!(err_new.contains("failed to open"), "{err_new}");
+    assert_eq!(query_video_source(&env, "brandnew001"), None);
+
+    // Re-adding `earlier0001` also fails on history write, rolls back the queue
+    // insert, and preserves its earlier `tabs` source.
+    let err_readd = env.err(&["add", "--source", "channel", "earlier0001"]);
+    assert!(err_readd.contains("failed to open"), "{err_readd}");
+    assert_eq!(
+        query_video_source(&env, "earlier0001").as_deref(),
+        Some("tabs")
+    );
+    assert!(env.ok(&["list"]).contains("Queue is empty"));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn filtered_next_and_random_use_source_and_readd_keeps_earliest() {
     let env = TestEnv::new("source-filter-pop");
+    // Place `channel` and unlabeled rows strictly in the middle so an unfiltered
+    // `next` (front) or stack pop (back) would never select them.
     env.ok(&["add", "--source", "tabs", "aaaaaaaaaa1"]);
     env.ok(&["add", "--source", "channel", "bbbbbbbbbb2"]);
     env.ok(&["add", "cccccccccc3"]);
+    env.ok(&["add", "--source", "tabs", "dddddddddd4"]);
 
-    // `next --source tabs` opens only the tabs video; its source outlives the queue row.
+    // `next --source channel` opens the middle `channel` video, not front `aaaaaaaaaa1`.
     let next_out = browser_command(&env, true)
-        .args(["next", "--source", "tabs"])
+        .args(["next", "--source", "channel"])
         .output()
         .unwrap();
     assert!(
@@ -2635,20 +2673,20 @@ fn filtered_next_and_random_use_source_and_readd_keeps_earliest() {
         "{}",
         String::from_utf8_lossy(&next_out.stderr)
     );
-    assert!(String::from_utf8_lossy(&next_out.stdout).contains("aaaaaaaaaa1"));
+    assert!(String::from_utf8_lossy(&next_out.stdout).contains("bbbbbbbbbb2"));
     assert_eq!(
-        query_video_source(&env, "aaaaaaaaaa1").as_deref(),
-        Some("tabs")
+        query_video_source(&env, "bbbbbbbbbb2").as_deref(),
+        Some("channel")
     );
 
     // Re-adding the opened video with another source preserves the earliest source.
-    env.ok(&["add", "--source", "channel", "aaaaaaaaaa1"]);
+    env.ok(&["add", "--source", "tabs", "bbbbbbbbbb2"]);
     assert_eq!(
-        query_video_source(&env, "aaaaaaaaaa1").as_deref(),
-        Some("tabs")
+        query_video_source(&env, "bbbbbbbbbb2").as_deref(),
+        Some("channel")
     );
 
-    // `random --source unknown` opens only the unlabeled video.
+    // `random --source unknown` opens only the unlabeled middle video.
     let rand_out = browser_command(&env, true)
         .args(["random", "--source", "unknown"])
         .output()
@@ -2661,6 +2699,6 @@ fn filtered_next_and_random_use_source_and_readd_keeps_earliest() {
     assert!(String::from_utf8_lossy(&rand_out.stdout).contains("cccccccccc3"));
     assert_eq!(
         table_ids(&env.ok(&["list"])),
-        vec!["bbbbbbbbbb2", "aaaaaaaaaa1"]
+        vec!["aaaaaaaaaa1", "dddddddddd4", "bbbbbbbbbb2"]
     );
 }

@@ -29,6 +29,8 @@ impl SelectionOrder {
 }
 
 // Literal substring matching: %, _ and quotes are data, not SQL patterns.
+// `unknown` is reserved on add, so COALESCE(vs.source, 'unknown') matches
+// unlabeled rows without colliding with any recorded source name.
 const SELECTION_WHERE: &str = "
     (:target IS NULL OR q.id = :target)
     AND (:query IS NULL OR instr(ytq_lower(q.id), :query) > 0
@@ -41,58 +43,25 @@ const SELECTION_WHERE: &str = "
          AND m.duration_seconds <= :duration))
     AND (:min_duration IS NULL OR (m.unavailable = 0
          AND m.duration_seconds >= :min_duration))
-    AND (:has_source = 0
-         OR (:include_unknown_source = 1 AND vs.source IS NULL)
-         OR (:sources_json IS NOT NULL
-             AND vs.source IN (SELECT value FROM json_each(:sources_json))))
+    AND (:sources IS NULL
+         OR COALESCE(vs.source, 'unknown') IN (SELECT value FROM json_each(:sources)))
 ";
 
-/// Owns the bound values for `SELECTION_WHERE`. Every statement using it binds
-/// through here, so a filter cannot be wired up on one command and missed on another.
-struct SelectionBindings<'a> {
+/// Binds `SELECTION_WHERE`. Every statement using it binds through here, so a
+/// filter cannot be wired up on one command and missed on another.
+fn selection_params<'a>(
     selection: &'a Selection,
-    target: Option<&'a str>,
-    has_source: i64,
-    include_unknown_source: i64,
-    sources_json: Option<String>,
-}
-
-impl<'a> SelectionBindings<'a> {
-    fn new(selection: &'a Selection, target: Option<&'a str>) -> Result<Self> {
-        let (has_source, include_unknown_source, sources_json) = match &selection.sources {
-            None => (0, 0, None),
-            Some(filter) => (
-                1,
-                i64::from(filter.include_unknown),
-                if filter.names.is_empty() {
-                    None
-                } else {
-                    Some(serde_json::to_string(&filter.names)?)
-                },
-            ),
-        };
-        Ok(Self {
-            selection,
-            target,
-            has_source,
-            include_unknown_source,
-            sources_json,
-        })
-    }
-
-    fn params(&self) -> Vec<(&'static str, &dyn ToSql)> {
-        vec![
-            (":target", &self.target),
-            (":query", &self.selection.query),
-            (":category", &self.selection.category_id),
-            (":channel", &self.selection.channel),
-            (":duration", &self.selection.max_duration),
-            (":min_duration", &self.selection.min_duration),
-            (":has_source", &self.has_source),
-            (":include_unknown_source", &self.include_unknown_source),
-            (":sources_json", &self.sources_json),
-        ]
-    }
+    target: &'a Option<&'a str>,
+) -> Vec<(&'static str, &'a dyn ToSql)> {
+    vec![
+        (":target", target),
+        (":query", &selection.query),
+        (":category", &selection.category_id),
+        (":channel", &selection.channel),
+        (":duration", &selection.max_duration),
+        (":min_duration", &selection.min_duration),
+        (":sources", &selection.sources),
+    ]
 }
 
 // journal_mode = WAL cannot change inside a transaction, so connection pragmas
@@ -480,8 +449,7 @@ impl Db {
             order.sql()
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let bindings = SelectionBindings::new(selection, None)?;
-        let mut params = bindings.params();
+        let mut params = selection_params(selection, &None);
         params.push((":limit", &limit));
         let rows = stmt.query_map(params.as_slice(), |row| {
             Ok(Video {
@@ -511,18 +479,21 @@ impl Db {
              ) RETURNING id, url, added_at, position",
             order.sql()
         );
-        let bindings = SelectionBindings::new(selection, target)?;
         self.conn
-            .query_row(&sql, bindings.params().as_slice(), |row| {
-                Ok(RemovedVideo {
-                    video: Video {
-                        id: row.get(0)?,
-                        url: row.get(1)?,
-                        added_at: row.get(2)?,
-                    },
-                    position: row.get(3)?,
-                })
-            })
+            .query_row(
+                &sql,
+                selection_params(selection, &target).as_slice(),
+                |row| {
+                    Ok(RemovedVideo {
+                        video: Video {
+                            id: row.get(0)?,
+                            url: row.get(1)?,
+                            added_at: row.get(2)?,
+                        },
+                        position: row.get(3)?,
+                    })
+                },
+            )
             .optional()
             .map_err(Into::into)
     }
@@ -1355,40 +1326,36 @@ mod tests {
 
     #[test]
     fn source_filter_selects_and_takes_matching_rows_while_keeping_video_source() {
-        use crate::selection::SourceFilter;
-
         let db = Db::open_in_memory().unwrap();
+        // Place `channel` and unlabeled rows strictly in the middle so an
+        // unfiltered Queue (front) or Stack (back) take would never pick them.
         db.add_video_with_source(&sample_video("tabs0000001"), Some("tabs"))
             .unwrap();
         db.add_video_with_source(&sample_video("chan0000001"), Some("channel"))
             .unwrap();
         db.add_video_with_source(&sample_video("plain000001"), None)
             .unwrap();
+        db.add_video_with_source(&sample_video("chan0000002"), Some("channel"))
+            .unwrap();
         db.add_video_with_source(&sample_video("tabs0000002"), Some("tabs"))
             .unwrap();
 
         assert_eq!(db.recorded_sources().unwrap(), vec!["channel", "tabs"]);
 
-        let tabs_only = Selection {
-            sources: Some(SourceFilter {
-                names: vec!["tabs".into()],
-                include_unknown: false,
-            }),
+        let channel_only = Selection {
+            sources: Some(r#"["channel"]"#.into()),
             ..Selection::default()
         };
         let ids: Vec<String> = db
-            .select_videos(&tabs_only, SelectionOrder::Queue, None)
+            .select_videos(&channel_only, SelectionOrder::Queue, None)
             .unwrap()
             .into_iter()
             .map(|v| v.id)
             .collect();
-        assert_eq!(ids, vec!["tabs0000001", "tabs0000002"]);
+        assert_eq!(ids, vec!["chan0000001", "chan0000002"]);
 
         let unknown_only = Selection {
-            sources: Some(SourceFilter {
-                names: vec![],
-                include_unknown: true,
-            }),
+            sources: Some(r#"["unknown"]"#.into()),
             ..Selection::default()
         };
         let ids: Vec<String> = db
@@ -1400,10 +1367,7 @@ mod tests {
         assert_eq!(ids, vec!["plain000001"]);
 
         let chan_and_unknown = Selection {
-            sources: Some(SourceFilter {
-                names: vec!["channel".into()],
-                include_unknown: true,
-            }),
+            sources: Some(r#"["channel","unknown"]"#.into()),
             ..Selection::default()
         };
         let ids: Vec<String> = db
@@ -1412,21 +1376,62 @@ mod tests {
             .into_iter()
             .map(|v| v.id)
             .collect();
-        assert_eq!(ids, vec!["chan0000001", "plain000001"]);
+        assert_eq!(ids, vec!["chan0000001", "plain000001", "chan0000002"]);
 
-        // Atomic take_matching respects SourceFilter and preserves video_source.
-        let popped = db
-            .take_matching(&tabs_only, SelectionOrder::Stack, None)
+        // Queue order takes the first matching middle row, not front `tabs0000001`.
+        let popped_queue = db
+            .take_matching(&channel_only, SelectionOrder::Queue, None)
             .unwrap()
             .unwrap();
-        assert_eq!(popped.video.id, "tabs0000002");
+        assert_eq!(popped_queue.video.id, "chan0000001");
         assert_eq!(
-            db.video_source("tabs0000002").unwrap().as_deref(),
-            Some("tabs")
+            db.video_source("chan0000001").unwrap().as_deref(),
+            Some("channel")
+        );
+
+        // Stack order takes the last matching middle row, not back `tabs0000002`.
+        let popped_stack = db
+            .take_matching(&channel_only, SelectionOrder::Stack, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(popped_stack.video.id, "chan0000002");
+        assert_eq!(
+            db.video_source("chan0000002").unwrap().as_deref(),
+            Some("channel")
+        );
+
+        // Random order with `unknown` takes the single unlabeled middle row.
+        let popped_unknown = db
+            .take_matching(&unknown_only, SelectionOrder::Random, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(popped_unknown.video.id, "plain000001");
+        assert_eq!(db.video_source("plain000001").unwrap(), None);
+
+        // Multi-source take_matching matches across both named and unknown rows
+        // while leaving non-matching front/back rows intact.
+        db.add_video_with_source(&sample_video("chan0000003"), Some("channel"))
+            .unwrap();
+        db.add_video_with_source(&sample_video("plain000002"), None)
+            .unwrap();
+        db.add_video_with_source(&sample_video("tabs0000003"), Some("tabs"))
+            .unwrap();
+        let mut taken = Vec::new();
+        while let Some(removed) = db
+            .take_matching(&chan_and_unknown, SelectionOrder::Random, None)
+            .unwrap()
+        {
+            taken.push(removed.video.id);
+        }
+        taken.sort();
+        assert_eq!(taken, vec!["chan0000003", "plain000002"]);
+        assert_eq!(
+            db.video_source("chan0000003").unwrap().as_deref(),
+            Some("channel")
         );
         assert_eq!(
             db.queue_ids().unwrap(),
-            vec!["tabs0000001", "chan0000001", "plain000001"]
+            vec!["tabs0000001", "tabs0000002", "tabs0000003"]
         );
     }
 }
