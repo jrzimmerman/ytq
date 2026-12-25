@@ -50,6 +50,14 @@ pub fn log_event(history_dir: &Path, event: &Event) -> Result<()> {
 }
 
 pub fn stream_history(history_dir: &Path) -> Result<Vec<Event>> {
+    read_history(history_dir, false)
+}
+
+pub fn stream_history_strict(history_dir: &Path) -> Result<Vec<Event>> {
+    read_history(history_dir, true)
+}
+
+fn read_history(history_dir: &Path, strict: bool) -> Result<Vec<Event>> {
     let mut events = Vec::new();
 
     let entries = match fs::read_dir(history_dir) {
@@ -60,19 +68,24 @@ pub fn stream_history(history_dir: &Path) -> Result<Vec<Event>> {
         }
     };
 
+    let mut paths = Vec::new();
     for entry in entries {
         let entry = entry
             .with_context(|| format!("failed to read an entry in {}", history_dir.display()))?;
         let path = entry.path();
 
-        if !path.is_file()
-            || !path
+        if path.is_file()
+            && path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
         {
-            continue;
+            paths.push(path);
         }
+    }
+    // Sort file paths so events sharing a timestamp keep a deterministic order.
+    paths.sort();
 
+    for path in paths {
         let file = fs::File::open(&path)
             .with_context(|| format!("failed to open history file {}", path.display()))?;
         let reader = BufReader::new(file);
@@ -84,6 +97,15 @@ pub fn stream_history(history_dir: &Path) -> Result<Vec<Event>> {
             }
             match serde_json::from_str::<Event>(&line) {
                 Ok(event) => events.push(event),
+                Err(error) if strict => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "invalid history event in {} line {}",
+                            path.display(),
+                            index + 1
+                        )
+                    });
+                }
                 Err(error) => eprintln!(
                     "Warning: skipping invalid history event in {} line {}: {error}",
                     path.display(),
@@ -243,6 +265,12 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].video_id, "aaaaaaaaaa1");
         assert_eq!(events[1].video_id, "bbbbbbbbbb2");
+
+        let strict_error = stream_history_strict(&dir).unwrap_err();
+        assert!(
+            strict_error.to_string().contains("line 2"),
+            "unexpected error: {strict_error:#}"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

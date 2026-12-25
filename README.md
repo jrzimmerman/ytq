@@ -71,17 +71,18 @@ ytq random
 
 | Command | Shortcut | Aliases | Description |
 |---------|----------|---------|-------------|
-| `ytq add <input>` | `a` | | Add video. Accepts URLs or IDs. |
+| `ytq add <input>` | `a` | | Add video. Accepts URLs, IDs, or `-` to read one per line from stdin. Supports `--json`. |
 | `ytq next [target]` | `n`, `p`, `w`, `o` | `play`, `watch`, `open` | Open & pop the next matching video. Supports category, channel, and duration filters. |
 | `ytq random` | `r` | `lucky` | Open & pop a random matching video. Supports the same filters as `next`. |
-| `ytq search [query]` | | | Search cached titles, channels, and IDs. Supports the same filters, `--limit N` (default 20), and `--all`. |
-| `ytq peek [n]` | `k` | | Look ahead. Show the next n videos (default: 1). Supports the same filters, `--limit N`, and `--all`. |
-| `ytq list` | `l` | `ls` | List all. Shows the full queue, oldest first in either mode. Supports the same filters, `--limit N`, and `--all`. |
+| `ytq search [query]` | | | Search cached titles, channels, and IDs. Supports the same filters, `--limit N` (default 20), `--all`, and `--json`. |
+| `ytq peek [n]` | `k` | | Look ahead. Show the next n videos (default: 1). Supports the same filters, `--limit N`, `--all`, and `--json`. |
+| `ytq list` | `l` | `ls` | List all. Shows the full queue, oldest first in either mode. Supports the same filters, `--limit N`, `--all`, and `--json`. |
 | `ytq remove <target>` | `d` | `rm`, `delete` | Delete. Removes item by ID or URL matching. |
-| `ytq fetch [target]` | `f` | | Fetch video metadata from YouTube Data API v3. |
+| `ytq fetch [target]` | `f` | | Fetch video metadata from YouTube Data API v3. Supports `--json`. |
+| `ytq history` | | | Show queue event history, oldest first. Supports `--json`. |
 | `ytq stats` | `s` | | Metrics. Shows current-year viewing statistics by default. Supports `--wrapped`, `--all-time`, `--week`, `--month`, `--year`, `--from`, `--to`. |
 | `ytq config <key> <value>` | `c` | | Settings. Keys: `mode`, `offline`, `youtube_api_key`. |
-| `ytq info` | `i` | | Debug. Prints the exact paths where your data is stored. |
+| `ytq info` | `i` | | Debug. Prints the exact paths where your data is stored. Supports `--json`. |
 
 ## Search and Choose a Video
 
@@ -170,6 +171,56 @@ with status 2, as does any other usage error such as combining `--limit` with
 `--all`. A failure that depends on saved state or on two flags together, such as
 an unknown `--category` or `--from` later than `--to`, exits with status 1, and so
 do malformed video IDs or URLs and bad config values.
+
+### Machine-Readable Output (`--json`) and Batch Add
+
+`add`, `list`, `peek`, `search`, `fetch`, `info`, and `history` accept an opt-in
+`--json` flag that writes **JSON Lines** (one JSON object per line) to stdout.
+Human-readable text stays the default and never switches automatically when
+stdout is piped.
+
+```bash
+# Add a single video or a batch from stdin
+ytq add --json dQw4w9WgXcQ
+printf 'dQw4w9WgXcQ\njNQXAC9IVRw\n' | ytq add - --json
+
+# Query queued videos, info, metadata fetches, and history
+ytq list --json | jq -r .id
+ytq peek 5 --json
+ytq search "rust" --json
+ytq fetch --json
+ytq info --json
+ytq history --json
+```
+
+Output shapes:
+
+- `ytq add --json <input>`: `{"input","id","url","added_at","status"}` with
+  `status` set to `"added"` or `"already_queued"`. Text-only hints are omitted.
+- `ytq add -` (with or without `--json`): reads one URL or video ID per line
+  from stdin, skipping blank lines, and emits one result per line in input order
+  after saving to SQLite and history. Invalid lines get `"status":"invalid"`
+  with an `"error"` message while later lines continue; the command exits with
+  status 1 if any line was invalid. Database or history errors stop the batch
+  with an error on stderr and exit status 1.
+- `ytq list --json`, `ytq peek --json`, `ytq search --json`: share one row shape
+  `{"id","url","added_at","metadata"}` where `metadata` is `null` until fetched
+  and otherwise holds every cached field including `unavailable`. Empty results
+  print zero lines; text headers and stderr "more matches" notices are omitted.
+- `ytq fetch --json`: emits `{"id","result"}` (`"fetched"`, `"unavailable"`, or
+  `"kept"`) per requested video as each API batch is saved, so a failure partway
+  keeps the saved lines on stdout before exiting 1 with an error on stderr.
+- `ytq info --json`: prints one JSON object with `paths` (`config`, `database`,
+  `categories`, `history`), `counts` (`queue`, `metadata`), and `config` (`mode`,
+  `offline`, `api_key_set`). The API key itself is never printed.
+- `ytq history --json`: streams every history event (`timestamp`, `action`,
+  `video_id`, `time_in_queue_sec`) oldest first. Unlike `stats`, it exits 1 on a
+  malformed history line.
+
+Errors that stop a command stay plain text on stderr with exit status 1.
+
+**Stability contract:** JSON fields are only ever added, never renamed or
+removed, so companion scripts can rely on existing keys across releases.
 
 ## Configuration
 
