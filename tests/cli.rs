@@ -2702,3 +2702,113 @@ fn filtered_next_and_random_use_source_and_readd_keeps_earliest() {
         vec!["aaaaaaaaaa1", "dddddddddd4", "bbbbbbbbbb2"]
     );
 }
+
+#[test]
+fn add_from_stdin_applies_source_keeps_earliest_and_composes_with_json() {
+    let env = TestEnv::new("add-stdin-source");
+
+    // Pre-seed one already-queued video with a different source and one removed
+    // video that already has an earlier source.
+    env.ok(&["add", "--source", "channel", "aaaaaaaaaa1"]);
+    env.ok(&["add", "--source", "channel", "bbbbbbbbbb2"]);
+    env.ok(&["remove", "bbbbbbbbbb2"]);
+
+    // Batch add from stdin with --source Tabs --json:
+    // - cccccccccc3: brand new -> added with source "tabs"
+    // - aaaaaaaaaa1: already queued -> already_queued, keeps "channel"
+    // - bbbbbbbbbb2: re-added after remove -> added, keeps earliest "channel"
+    // - https://vimeo.com/123: invalid -> status "invalid", batch continues
+    // - dddddddddd4: brand new -> added with source "tabs"
+    let stdin_payload =
+        "\ncccccccccc3\naaaaaaaaaa1\nbbbbbbbbbb2\nhttps://vimeo.com/123\ndddddddddd4\n";
+    let mut child = env
+        .command()
+        .args(["add", "-", "--json", "--source", "Tabs"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), stdin_payload.as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        !output.status.success(),
+        "expected exit 1 due to invalid line in batch"
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 5, "{stdout}");
+    assert_eq!(rows[0]["id"], "cccccccccc3");
+    assert_eq!(rows[0]["status"], "added");
+    assert_eq!(rows[1]["id"], "aaaaaaaaaa1");
+    assert_eq!(rows[1]["status"], "already_queued");
+    assert_eq!(rows[2]["id"], "bbbbbbbbbb2");
+    assert_eq!(rows[2]["status"], "added");
+    assert_eq!(rows[3]["status"], "invalid");
+    assert_eq!(rows[4]["id"], "dddddddddd4");
+    assert_eq!(rows[4]["status"], "added");
+
+    assert_eq!(
+        query_video_source(&env, "cccccccccc3").as_deref(),
+        Some("tabs")
+    );
+    assert_eq!(
+        query_video_source(&env, "dddddddddd4").as_deref(),
+        Some("tabs")
+    );
+    assert_eq!(
+        query_video_source(&env, "aaaaaaaaaa1").as_deref(),
+        Some("channel")
+    );
+    assert_eq!(
+        query_video_source(&env, "bbbbbbbbbb2").as_deref(),
+        Some("channel")
+    );
+
+    // Filter via --json --source returns only the matching videos.
+    let list_json = env.ok(&["list", "--json", "--source", "tabs"]);
+    let ids: Vec<String> = list_json
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(ids, vec!["cccccccccc3", "dddddddddd4"]);
+
+    // Plain text stdin batch add with --source also works and exits 0 on valid lines.
+    let mut text_child = env
+        .command()
+        .args(["add", "-", "--source", "takeout"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(text_child.stdin.as_mut().unwrap(), b"eeeeeeeeee5\n").unwrap();
+    let text_out = text_child.wait_with_output().unwrap();
+    assert!(text_out.status.success());
+    assert_eq!(
+        query_video_source(&env, "eeeeeeeeee5").as_deref(),
+        Some("takeout")
+    );
+
+    // Reserved source on `ytq add -` fails with exit 2 without queuing anything.
+    let mut bad_child = env
+        .command()
+        .args(["add", "-", "--source", "unknown"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(bad_child.stdin.as_mut().unwrap(), b"ffffffffff6\n").unwrap();
+    let bad_out = bad_child.wait_with_output().unwrap();
+    assert_eq!(bad_out.status.code(), Some(2));
+    assert_eq!(query_video_source(&env, "ffffffffff6"), None);
+}

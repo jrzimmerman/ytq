@@ -199,9 +199,11 @@ Output shapes:
 
 - `ytq add --json <input>`: `{"input","id","url","added_at","status"}` with
   `status` set to `"added"` or `"already_queued"`. Text-only hints are omitted.
-- `ytq add -` (with or without `--json`): reads one URL or video ID per line
-  from stdin, skipping blank lines, and emits one result per line in input order
-  after saving to SQLite and history. Invalid lines get `"status":"invalid"`
+- `ytq add -` (with or without `--json`, and optionally `--source NAME`): reads
+  one URL or video ID per line from stdin, skipping blank lines, and emits one
+  result per line in input order after saving to SQLite and history. When
+  `--source NAME` is given, it is recorded for every newly queued video in the
+  batch that does not already have a source. Invalid lines get `"status":"invalid"`
   with an `"error"` message while later lines continue; the command exits with
   status 1 if any line was invalid. Database or history errors stop the batch
   with an error on stderr and exit status 1.
