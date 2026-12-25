@@ -32,6 +32,10 @@ enum Commands {
         /// Output results as JSON Lines (one object per line)
         #[arg(long)]
         json: bool,
+
+        /// Record where the video came from (1-32 chars of a-z, 0-9, -, _; 'unknown' is reserved)
+        #[arg(long, value_name = "NAME", value_parser = selection::parse_add_source)]
+        source: Option<String>,
     },
 
     /// Open the next matching video and remove it from the queue
@@ -250,7 +254,11 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Add { input, json } => commands::add(&input, json),
+        Commands::Add {
+            input,
+            json,
+            source,
+        } => commands::add(&input, json, source.as_deref()),
         Commands::Next { target, selection } => commands::next(target.as_deref(), &selection),
         Commands::Search {
             query,
@@ -368,5 +376,38 @@ mod tests {
         assert!(Cli::try_parse_from(["ytq", "fetch", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["ytq", "info", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["ytq", "history", "--json"]).is_ok());
+    }
+
+    #[test]
+    fn add_and_selectors_parse_and_validate_source_flags() {
+        let parsed =
+            Cli::try_parse_from(["ytq", "add", "dQw4w9WgXcQ", "--source", "Tabs"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Commands::Add {
+                source: Some(ref s),
+                ..
+            } if s == "tabs"
+        ));
+        assert!(Cli::try_parse_from(["ytq", "add", "-", "--source", "tabs"]).is_ok());
+        assert!(Cli::try_parse_from(["ytq", "add", "-", "--json", "--source", "tabs"]).is_ok());
+        assert!(Cli::try_parse_from(["ytq", "add", "dQw4w9WgXcQ", "--source", "unknown"]).is_err());
+        assert!(Cli::try_parse_from(["ytq", "add", "dQw4w9WgXcQ", "--source", ""]).is_err());
+        assert!(Cli::try_parse_from(["ytq", "add", "dQw4w9WgXcQ", "--source", "bad!"]).is_err());
+
+        for cmd in ["list", "peek", "search", "next", "random"] {
+            assert!(
+                Cli::try_parse_from(["ytq", cmd, "--source", "tabs,unknown"]).is_ok(),
+                "{cmd}"
+            );
+            assert!(
+                Cli::try_parse_from(["ytq", cmd, "--source", ""]).is_err(),
+                "{cmd}"
+            );
+            assert!(
+                Cli::try_parse_from(["ytq", cmd, "--source", "tabs,"]).is_err(),
+                "{cmd}"
+            );
+        }
     }
 }

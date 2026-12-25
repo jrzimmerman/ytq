@@ -3,6 +3,9 @@ use std::collections::HashMap;
 use anyhow::{Result, bail};
 use clap::Args;
 
+/// Reserved filter name matching videos with no recorded source.
+pub const UNKNOWN_SOURCE: &str = "unknown";
+
 /// Metadata constraints shared by every command that selects queued videos.
 #[derive(Args, Debug, Default)]
 pub struct SelectionArgs {
@@ -21,6 +24,15 @@ pub struct SelectionArgs {
     /// Minimum video duration, inclusive (e.g. 2m, 10m, 1h, 90s)
     #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
     pub min_duration: Option<i64>,
+
+    /// Comma-separated source names (use 'unknown' for videos without a source)
+    #[arg(
+        long,
+        value_name = "NAME[,NAME...]",
+        value_delimiter = ',',
+        value_parser = parse_source_filter
+    )]
+    pub source: Vec<String>,
 }
 
 /// Row-count flags shared by every command that displays queued videos.
@@ -53,6 +65,8 @@ pub struct Selection {
     pub channel: Option<String>,
     pub max_duration: Option<i64>,
     pub min_duration: Option<i64>,
+    /// JSON array of validated source names (may include `"unknown"`).
+    pub sources: Option<String>,
 }
 
 impl SelectionArgs {
@@ -61,12 +75,14 @@ impl SelectionArgs {
             || self.channel.is_some()
             || self.max_duration.is_some()
             || self.min_duration.is_some()
+            || !self.source.is_empty()
     }
 
     pub fn resolve(
         &self,
         query: Option<&str>,
         load_categories: impl FnOnce() -> Result<HashMap<String, String>>,
+        load_sources: impl FnOnce() -> Result<Vec<String>>,
     ) -> Result<Selection> {
         if let (Some(min), Some(max)) = (self.min_duration, self.max_duration)
             && min > max
@@ -83,8 +99,72 @@ impl SelectionArgs {
             channel: self.channel.clone(),
             max_duration: self.max_duration,
             min_duration: self.min_duration,
+            sources: resolve_sources(&self.source, load_sources)?,
         })
     }
+}
+
+/// Validates a source name for `ytq add --source`. Lowercased; rejects `unknown`.
+pub fn parse_add_source(value: &str) -> Result<String, String> {
+    let normalized = parse_source_filter(value)?;
+    if normalized == UNKNOWN_SOURCE {
+        return Err(format!(
+            "'{UNKNOWN_SOURCE}' is reserved and cannot be used as a source name"
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Validates a single source token for `--source` filtering (`unknown` allowed).
+pub fn parse_source_filter(value: &str) -> Result<String, String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.len() > 32
+        || !normalized
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err("source name must be 1 to 32 characters of a-z, 0-9, - and _".into());
+    }
+    Ok(normalized)
+}
+
+fn resolve_sources(
+    raw: &[String],
+    load_sources: impl FnOnce() -> Result<Vec<String>>,
+) -> Result<Option<String>> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+
+    let mut names = Vec::new();
+    for item in raw {
+        if !names.contains(item) {
+            names.push(item.clone());
+        }
+    }
+
+    if names.iter().any(|name| name != UNKNOWN_SOURCE) {
+        let recorded = load_sources()?;
+        for name in &names {
+            if name == UNKNOWN_SOURCE {
+                continue;
+            }
+            if !recorded.iter().any(|r| r == name) {
+                if recorded.is_empty() {
+                    bail!(
+                        "unknown source '{name}'; no sources have been recorded yet (use --source {UNKNOWN_SOURCE} for videos without a source)"
+                    );
+                }
+                bail!(
+                    "unknown source '{name}'; recorded sources: {}",
+                    recorded.join(", ")
+                );
+            }
+        }
+    }
+
+    Ok(Some(serde_json::to_string(&names)?))
 }
 
 /// Normalizes free-text matching input, which is always compared lowercase.
@@ -251,11 +331,20 @@ mod tests {
             ..SelectionArgs::default()
         };
         let no_categories = || Ok(HashMap::new());
-        assert!(range(600, 600).resolve(None, no_categories).is_ok());
-        assert!(range(60, 600).resolve(None, no_categories).is_ok());
+        let no_sources = || Ok(Vec::new());
+        assert!(
+            range(600, 600)
+                .resolve(None, no_categories, no_sources)
+                .is_ok()
+        );
+        assert!(
+            range(60, 600)
+                .resolve(None, no_categories, no_sources)
+                .is_ok()
+        );
         assert_eq!(
             range(601, 600)
-                .resolve(None, no_categories)
+                .resolve(None, no_categories, no_sources)
                 .unwrap_err()
                 .to_string(),
             "minimum duration must not exceed maximum duration"
@@ -265,17 +354,21 @@ mod tests {
     #[test]
     fn categories_load_only_to_resolve_a_name() {
         let unreadable = || bail!("categories cache is unreadable");
+        let no_sources = || Ok(Vec::new());
         let by_id = SelectionArgs {
             category: Some("28".into()),
             ..SelectionArgs::default()
         };
         assert_eq!(
-            by_id.resolve(None, unreadable).unwrap().category_id,
+            by_id
+                .resolve(None, unreadable, no_sources)
+                .unwrap()
+                .category_id,
             Some("28".into())
         );
         assert!(
             SelectionArgs::default()
-                .resolve(None, unreadable)
+                .resolve(None, unreadable, no_sources)
                 .unwrap()
                 .category_id
                 .is_none()
@@ -286,10 +379,89 @@ mod tests {
         };
         assert!(
             by_name
-                .resolve(None, unreadable)
+                .resolve(None, unreadable, no_sources)
                 .unwrap_err()
                 .to_string()
                 .contains("unreadable")
+        );
+    }
+
+    #[test]
+    fn source_parsers_normalize_validate_length_chars_and_reserved_unknown() {
+        assert_eq!(parse_add_source("Tabs").unwrap(), "tabs");
+        assert_eq!(parse_add_source("my-source_01").unwrap(), "my-source_01");
+        assert_eq!(parse_add_source(&"a".repeat(32)).unwrap(), "a".repeat(32));
+        assert_eq!(parse_source_filter("UNKNOWN").unwrap(), "unknown");
+
+        for bad in ["", "   ", "bad space", "tabs!", "café", &"a".repeat(33)] {
+            assert!(parse_add_source(bad).is_err(), "add: {bad}");
+            assert!(parse_source_filter(bad).is_err(), "filter: {bad}");
+        }
+        assert!(
+            parse_add_source("unknown")
+                .unwrap_err()
+                .contains("reserved")
+        );
+        assert!(
+            parse_add_source("UNKNOWN")
+                .unwrap_err()
+                .contains("reserved")
+        );
+    }
+
+    #[test]
+    fn source_resolution_validates_against_recorded_and_handles_unknown() {
+        let no_categories = || Ok(HashMap::new());
+        let unreachable_sources = || bail!("sources should not be queried");
+
+        let unknown_only = SelectionArgs {
+            source: vec!["unknown".into()],
+            ..SelectionArgs::default()
+        };
+        assert_eq!(
+            unknown_only
+                .resolve(None, no_categories, unreachable_sources)
+                .unwrap()
+                .sources
+                .as_deref(),
+            Some(r#"["unknown"]"#)
+        );
+
+        let recorded = || Ok(vec!["channel".into(), "tabs".into()]);
+        let mixed = SelectionArgs {
+            source: vec!["tabs".into(), "unknown".into(), "tabs".into()],
+            ..SelectionArgs::default()
+        };
+        assert_eq!(
+            mixed
+                .resolve(None, no_categories, recorded)
+                .unwrap()
+                .sources
+                .as_deref(),
+            Some(r#"["tabs","unknown"]"#)
+        );
+
+        let typo = SelectionArgs {
+            source: vec!["tab".into()],
+            ..SelectionArgs::default()
+        };
+        assert_eq!(
+            typo.resolve(None, no_categories, recorded)
+                .unwrap_err()
+                .to_string(),
+            "unknown source 'tab'; recorded sources: channel, tabs"
+        );
+
+        let empty_db = SelectionArgs {
+            source: vec!["tabs".into()],
+            ..SelectionArgs::default()
+        };
+        assert!(
+            empty_db
+                .resolve(None, no_categories, || Ok(Vec::new()))
+                .unwrap_err()
+                .to_string()
+                .contains("no sources have been recorded yet")
         );
     }
 }
