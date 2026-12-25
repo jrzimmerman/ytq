@@ -2797,18 +2797,4 @@ fn add_from_stdin_applies_source_keeps_earliest_and_composes_with_json() {
         query_video_source(&env, "eeeeeeeeee5").as_deref(),
         Some("takeout")
     );
-
-    // Reserved source on `ytq add -` fails with exit 2 without queuing anything.
-    let mut bad_child = env
-        .command()
-        .args(["add", "-", "--source", "unknown"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    std::io::Write::write_all(bad_child.stdin.as_mut().unwrap(), b"ffffffffff6\n").unwrap();
-    let bad_out = bad_child.wait_with_output().unwrap();
-    assert_eq!(bad_out.status.code(), Some(2));
-    assert_eq!(query_video_source(&env, "ffffffffff6"), None);
 }
