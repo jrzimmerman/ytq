@@ -84,14 +84,15 @@ Let `cargo fmt` handle intra-group ordering.
   `println!` panics with "failed printing to stdout" when the reader closes the pipe,
   which happens for something as ordinary as `ytq list | head`. `outln!` exits quietly instead.
 - `outln!` exits the process, so never call it between a queue change and the work that
-  completes it. Use `output::try_write_line`, undo the change on error, then call
+  completes it. Use `output::try_write_line`, release any opening mark on error, then call
   `output::exit_on_write_error`, as `open_and_record_watch` does.
 - Keep stdout for data the user asked for and `eprintln!` for warnings and progress,
   so `ytq list > file` stays clean and pipelines keep working.
 
 ### Persistence
 
-- Queue and metadata mutations go through the `Db` struct in `src/db.rs`.
+- Queue, history and metadata mutations go through the `Db` struct in `src/db.rs`.
+  Commit queue changes and their events together; do not write legacy history files.
 - Open one `Db` per command via `Db::open(&paths.db_file)`.
 - Schema changes use numbered migration steps stamped in SQLite's `PRAGMA user_version`.
   Never edit a shipped step; add a new numbered step instead.

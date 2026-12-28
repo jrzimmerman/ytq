@@ -5,7 +5,8 @@ records observations from real usage that guide future Wrapped-style insights.
 
 ## Event Semantics
 
-`ytq` records queue operations, not playback progress:
+`ytq` reads the event log in `ytq.db`. Events commit with their queue changes
+and record queue operations, not playback progress:
 
 - `Queued` means a video ID entered the queue.
 - `Watched` means `ytq next` or `ytq random` popped the video and successfully

@@ -6,7 +6,6 @@ use std::path::Path;
 use crate::models::{Config, Event};
 
 use anyhow::{Context, Result};
-use jiff::tz::TimeZone;
 
 pub fn load_config(path: &Path) -> Result<Config> {
     let data = match fs::read_to_string(path) {
@@ -26,38 +25,7 @@ pub fn save_config(path: &Path, config: &Config) -> Result<()> {
     write_atomic(path, &data, true)
 }
 
-pub fn log_event(history_dir: &Path, event: &Event) -> Result<()> {
-    // Partitioned by UTC month, so a change of time zone never moves an event.
-    let date = TimeZone::UTC.to_datetime(event.timestamp).date();
-    let (year, month) = (date.year(), date.month());
-
-    // Partition: ~/.local/share/ytq/history/2026-01.jsonl
-    let log_file_path = history_dir.join(format!("{year}-{month:02}.jsonl"));
-
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_file_path)
-        .with_context(|| format!("failed to open {}", log_file_path.display()))?;
-
-    let mut log_entry =
-        serde_json::to_string(event).context("failed to serialize history event")?;
-    log_entry.push('\n');
-    file.write_all(log_entry.as_bytes())
-        .with_context(|| format!("failed to append to {}", log_file_path.display()))?;
-
-    Ok(())
-}
-
-pub fn stream_history(history_dir: &Path) -> Result<Vec<Event>> {
-    read_history(history_dir, false)
-}
-
-pub fn stream_history_strict(history_dir: &Path) -> Result<Vec<Event>> {
-    read_history(history_dir, true)
-}
-
-fn read_history(history_dir: &Path, strict: bool) -> Result<Vec<Event>> {
+pub fn read_legacy_history(history_dir: &Path) -> Result<Vec<Event>> {
     let mut events = Vec::new();
 
     let entries = match fs::read_dir(history_dir) {
@@ -74,10 +42,12 @@ fn read_history(history_dir: &Path, strict: bool) -> Result<Vec<Event>> {
             .with_context(|| format!("failed to read an entry in {}", history_dir.display()))?;
         let path = entry.path();
 
-        if path.is_file()
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+            && fs::metadata(&path)
+                .with_context(|| format!("failed to inspect {}", path.display()))?
+                .is_file()
         {
             paths.push(path);
         }
@@ -92,30 +62,17 @@ fn read_history(history_dir: &Path, strict: bool) -> Result<Vec<Event>> {
         for (index, line) in reader.lines().enumerate() {
             let line = line
                 .with_context(|| format!("failed to read {} line {}", path.display(), index + 1))?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<Event>(&line) {
-                Ok(event) => events.push(event),
-                Err(error) if strict => {
-                    return Err(error).with_context(|| {
-                        format!(
-                            "invalid history event in {} line {}",
-                            path.display(),
-                            index + 1
-                        )
-                    });
-                }
-                Err(error) => eprintln!(
-                    "Warning: skipping invalid history event in {} line {}: {error}",
+            let event = serde_json::from_str(&line).with_context(|| {
+                format!(
+                    "invalid history event in {} line {}",
                     path.display(),
                     index + 1
-                ),
-            }
+                )
+            })?;
+            events.push(event);
         }
     }
 
-    // Sort logic is critical now that we read multiple files.
     events.sort_by_key(|event| event.timestamp);
 
     Ok(events)
@@ -236,7 +193,7 @@ mod tests {
     }
 
     #[test]
-    fn history_is_sorted_and_malformed_lines_are_skipped() {
+    fn legacy_history_sorts_parsed_timestamps_and_rejects_malformed_lines() {
         let dir = temp_dir("history");
         let path = dir.join("2025-01.jsonl");
         let later = Event {
@@ -254,19 +211,24 @@ mod tests {
         fs::write(
             &path,
             format!(
-                "{}\ninvalid\n{}\n",
+                "{}\n{}\n",
                 serde_json::to_string(&later).unwrap(),
                 serde_json::to_string(&earlier).unwrap()
             ),
         )
         .unwrap();
 
-        let events = stream_history(&dir).unwrap();
+        let events = read_legacy_history(&dir).unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].video_id, "aaaaaaaaaa1");
         assert_eq!(events[1].video_id, "bbbbbbbbbb2");
 
-        let strict_error = stream_history_strict(&dir).unwrap_err();
+        fs::write(
+            &path,
+            format!("{}\ninvalid\n", serde_json::to_string(&later).unwrap()),
+        )
+        .unwrap();
+        let strict_error = read_legacy_history(&dir).unwrap_err();
         assert!(
             strict_error.to_string().contains("line 2"),
             "unexpected error: {strict_error:#}"

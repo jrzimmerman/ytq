@@ -263,25 +263,200 @@ fn selection_rejects_invalid_filters_and_never_pops_nonmatches() {
 // macOS uses an absolute /usr/bin/open path, so it cannot use this fixture.
 #[cfg(target_os = "linux")]
 fn browser_command(env: &TestEnv, success: bool) -> Command {
+    command_with_launchers(
+        env,
+        if success {
+            "#!/bin/sh\nexit 0\n"
+        } else {
+            "#!/bin/sh\nexit 1\n"
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn command_with_launchers(env: &TestEnv, script: &str) -> Command {
     use std::os::unix::fs::PermissionsExt;
     let bin = env.root.join("bin");
     fs::create_dir_all(&bin).unwrap();
     for launcher in ["xdg-open", "gio", "gnome-open", "kde-open"] {
         let path = bin.join(launcher);
-        fs::write(
-            &path,
-            if success {
-                "#!/bin/sh\nexit 0\n"
-            } else {
-                "#!/bin/sh\nexit 1\n"
-            },
-        )
-        .unwrap();
+        fs::write(&path, script).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let mut command = env.command();
     command.env("PATH", bin);
     command
+}
+
+// The launcher reports the URL it received, then waits for an explicit reply.
+#[cfg(target_os = "linux")]
+struct PausedLauncher(std::net::TcpListener);
+
+#[cfg(target_os = "linux")]
+impl PausedLauncher {
+    fn new() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        Self(listener)
+    }
+
+    fn command(&self, env: &TestEnv) -> Command {
+        command_with_launchers(
+            env,
+            &format!(
+                "#!/bin/bash\nexec 3<>/dev/tcp/127.0.0.1/{} || exit 1\nprintf '%s\\n' \"$1\" >&3\nread -r release <&3\n",
+                self.0.local_addr().unwrap().port(),
+            ),
+        )
+    }
+
+    fn accept(&self) -> (String, std::net::TcpStream) {
+        use std::io::{BufRead, BufReader, ErrorKind};
+        use std::time::{Duration, Instant};
+        let limit = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.0.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut url = String::new();
+                    BufReader::new(&stream).read_line(&mut url).unwrap();
+                    return (url.trim_end().into(), stream);
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock && Instant::now() < limit => {
+                    std::thread::yield_now();
+                }
+                Err(err) => panic!("launcher did not connect: {err}"),
+            }
+        }
+    }
+}
+
+// YTQ-14 requires Ctrl-C and process death during the launcher handoff to keep order.
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupted_next_preserves_position_and_only_temporarily_holds_the_row() {
+    use std::os::unix::process::ExitStatusExt;
+    for signal in ["INT", "KILL"] {
+        let env = TestEnv::new("interrupted-next");
+        let first = "dQw4w9WgXcQ";
+        let second = "jNQXAC9IVRw";
+        env.ok(&["add", "--source", "tabs", first]);
+        env.ok(&["add", second]);
+        let queue = env.ok(&["list", "--json"]);
+        let history = env.ok(&["history", "--json"]);
+        let launcher = PausedLauncher::new();
+        let mut child = launcher
+            .command(&env)
+            .arg("next")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (url, launch) = launcher.accept();
+        assert_eq!(url, video_url(first));
+        let status = Command::new("/bin/kill")
+            .args(["-s", signal, &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(
+            child.wait().unwrap().signal(),
+            Some(if signal == "INT" { 2 } else { 9 })
+        );
+        drop(launch);
+        assert_eq!(env.ok(&["list", "--json"]), queue);
+        assert_eq!(env.ok(&["history", "--json"]), history);
+
+        let skipped = browser_command(&env, true)
+            .args(["next", "--source", "tabs"])
+            .output()
+            .unwrap();
+        assert!(skipped.status.success());
+        assert!(String::from_utf8_lossy(&skipped.stdout).contains("No matching videos"));
+        if signal == "KILL" {
+            let db = rusqlite::Connection::open(env.data_dir().join("ytq.db")).unwrap();
+            assert_eq!(
+                db.execute(
+                    "UPDATE queue SET opening_at = unixepoch() - 60 WHERE opening_at IS NOT NULL",
+                    []
+                )
+                .unwrap(),
+                1
+            );
+        }
+        let mut retry = browser_command(&env, true);
+        retry.arg("next");
+        if signal == "INT" {
+            retry.arg(first);
+        }
+        let output = retry.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(first),
+            "{output:?}"
+        );
+        assert!(!env.ok(&["list", "--json"]).contains(first));
+    }
+}
+
+// YTQ-14 requires simultaneous automatic opens to claim different videos.
+#[cfg(target_os = "linux")]
+#[test]
+fn simultaneous_next_commands_open_different_videos() {
+    use std::io::Write;
+    let env = TestEnv::new("simultaneous-next");
+    env.ok(&["add", "dQw4w9WgXcQ"]);
+    env.ok(&["add", "jNQXAC9IVRw"]);
+    let before = env.ok(&["list", "--json"]);
+    let launcher = PausedLauncher::new();
+    let mut cmd = launcher.command(&env);
+    cmd.arg("next").stdout(Stdio::null()).stderr(Stdio::piped());
+    let first = cmd.spawn().unwrap();
+    let (url1, mut launch1) = launcher.accept();
+    let second = cmd.spawn().unwrap();
+    let (url2, mut launch2) = launcher.accept();
+    assert_eq!(url1, video_url("dQw4w9WgXcQ"));
+    assert_eq!(url2, video_url("jNQXAC9IVRw"));
+    assert_eq!(env.ok(&["list", "--json"]), before);
+    for (child, launch) in [(first, &mut launch1), (second, &mut launch2)] {
+        launch.write_all(b"released\n").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    assert!(env.ok(&["list", "--json"]).is_empty());
+    let history = env.ok(&["history", "--json"]);
+    assert_eq!(history.matches("\"Watched\"").count(), 2, "{history}");
+}
+
+// YTQ-14 requires a launched video to stay queued if Watched cannot be saved.
+#[cfg(target_os = "linux")]
+#[test]
+fn rejected_watch_keeps_queue_and_history_unchanged() {
+    use std::io::Write;
+    let env = TestEnv::new("watch-rollback");
+    env.ok(&["add", "dQw4w9WgXcQ"]);
+    env.ok(&["add", "jNQXAC9IVRw"]);
+    let queue = env.ok(&["list", "--json"]);
+    let history = env.ok(&["history", "--json"]);
+    reject_history_inserts(&env);
+    let launcher = PausedLauncher::new();
+    let child = launcher
+        .command(&env)
+        .arg("next")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (url, mut launch) = launcher.accept();
+    assert_eq!(url, video_url("dQw4w9WgXcQ"));
+    launch.write_all(b"released\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("rejected history event"));
+    assert_eq!(env.ok(&["list", "--json"]), queue);
+    assert_eq!(env.ok(&["history", "--json"]), history);
 }
 
 #[cfg(target_os = "linux")]
@@ -369,10 +544,16 @@ fn next_and_random_keep_the_video_when_stdout_is_closed() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(env.ok(&["list"]), before, "`ytq {command}`");
-        let history: String = fs::read_dir(env.data_dir().join("history"))
-            .unwrap()
-            .map(|file| fs::read_to_string(file.unwrap().path()).unwrap())
-            .collect();
+        let db = rusqlite::Connection::open(env.data_dir().join("ytq.db")).unwrap();
+        let held: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM queue WHERE opening_at IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(held, 0, "{command} left a video temporarily unavailable");
+        let history = env.ok(&["history", "--json"]);
         assert_eq!(history.matches("\"Queued\"").count(), 2, "{history}");
         assert!(
             !history.contains("\"Watched\""),
@@ -1215,6 +1396,7 @@ fn deprecated_fetch_all_covers_the_same_videos_as_queue_and_history() {
     assert_eq!(fetch_count(&["--queue", "--history"]), both);
     assert_eq!(fetch_count(&[]), queue_only);
     assert_eq!(fetch_count(&["--queue"]), queue_only);
+    assert_eq!(fetch_count(&["--history"]), both);
 }
 
 #[test]
@@ -1533,18 +1715,14 @@ fn info_reports_the_overridden_paths_and_row_counts() {
         "info should honor YTQ_DATA_DIR, got: {info}"
     );
     assert!(info.contains("Queue Rows:    1"), "got: {info}");
-    assert!(info.contains("Schema Version: 2"), "got: {info}");
+    assert!(info.contains("Schema Version: 3"), "got: {info}");
 }
 
-#[test]
-fn v0_database_upgrades_to_v2_preserving_rows() {
-    let env = TestEnv::new("v0-upgrade");
-    let db_path = env.data_dir().join("ytq.db");
-
-    {
-        let raw = rusqlite::Connection::open(&db_path).unwrap();
-        raw.execute_batch(
-            r#"
+// Shipped schema used before history moved to SQLite.
+fn legacy_database(env: &TestEnv, version: i32) -> rusqlite::Connection {
+    let raw = rusqlite::Connection::open(env.data_dir().join("ytq.db")).unwrap();
+    raw.execute_batch(
+        r#"
             CREATE TABLE IF NOT EXISTS queue (
                 id          TEXT PRIMARY KEY,
                 url         TEXT NOT NULL,
@@ -1569,8 +1747,41 @@ fn v0_database_upgrades_to_v2_preserving_rows() {
             CREATE INDEX IF NOT EXISTS idx_metadata_channel ON metadata(channel);
             CREATE INDEX IF NOT EXISTS idx_metadata_category ON metadata(category_id);
             "#,
+    )
+    .unwrap();
+    if version == 2 {
+        raw.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE video_source (id TEXT PRIMARY KEY, source TEXT NOT NULL, recorded_at TEXT NOT NULL);
+             CREATE INDEX idx_video_source_source ON video_source(source);
+             PRAGMA user_version = 2;",
+        ).unwrap();
+    }
+    raw
+}
+
+fn seed_legacy_queue(db: &rusqlite::Connection, ids: &[&str]) {
+    for (position, id) in ids.iter().enumerate() {
+        db.execute(
+            "INSERT INTO queue (id, url, added_at, position) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                id,
+                video_url(id),
+                "2025-12-20 02:50:01.358692+00:00",
+                i64::try_from(position).unwrap() + 1
+            ],
         )
         .unwrap();
+    }
+}
+
+#[test]
+fn v0_database_upgrades_to_v3_preserving_rows() {
+    let env = TestEnv::new("v0-upgrade");
+    let db_path = env.data_dir().join("ytq.db");
+
+    {
+        let raw = legacy_database(&env, 0);
         raw.execute(
             "INSERT INTO queue (id, url, added_at, position) VALUES (?1, ?2, ?3, ?4)",
             rusqlite::params![
@@ -1605,7 +1816,7 @@ fn v0_database_upgrades_to_v2_preserving_rows() {
     let info = env.ok(&["info"]);
     assert!(info.contains("Queue Rows:    1"), "got: {info}");
     assert!(info.contains("Metadata Rows: 1"), "got: {info}");
-    assert!(info.contains("Schema Version: 2"), "got: {info}");
+    assert!(info.contains("Schema Version: 3"), "got: {info}");
 
     let list = env.ok(&["list"]);
     assert!(list.contains("Never Gonna Give You Up"), "got: {list}");
@@ -1614,7 +1825,7 @@ fn v0_database_upgrades_to_v2_preserving_rows() {
     let version: i32 = raw
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 }
 
 #[test]
@@ -1630,7 +1841,7 @@ fn newer_schema_version_fails_with_upgrade_message() {
     let stderr = env.err(&["info"]);
     assert!(
         stderr.contains(
-            "database schema version 99 is newer than this ytq supports (2); install a newer ytq"
+            "database schema version 99 is newer than this ytq supports (3); install a newer ytq"
         ),
         "got: {stderr}"
     );
@@ -1691,25 +1902,15 @@ fn stats_rejects_an_inverted_custom_range() {
 }
 
 #[test]
-fn history_survives_a_watched_video_and_feeds_stats() {
+fn skipped_video_stays_in_history_and_feeds_stats() {
     let env = TestEnv::new("history");
 
     env.ok(&["add", "dQw4w9WgXcQ"]);
-    // `next` launches a browser, so drive the removal through `remove`, which
-    // writes a Skipped event through the same history path.
     env.ok(&["remove", "dQw4w9WgXcQ"]);
 
-    let history_dir = env.data_dir().join("history");
-    let files: Vec<PathBuf> = fs::read_dir(&history_dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
-        .collect();
-    assert_eq!(files.len(), 1, "expected one monthly history file");
-
-    let contents = fs::read_to_string(&files[0]).unwrap();
-    assert!(contents.contains("\"Queued\""), "got: {contents}");
-    assert!(contents.contains("\"Skipped\""), "got: {contents}");
+    let contents = env.ok(&["history", "--json"]);
+    assert!(contents.contains("\"Queued\""), "{contents}");
+    assert!(contents.contains("\"Skipped\""), "{contents}");
 
     let stats = env.ok(&["stats"]);
     assert!(stats.contains("Videos Added:          1"), "got: {stats}");
@@ -1755,7 +1956,7 @@ fn data_directories_are_created_on_first_use() {
     env.ok(&["add", "dQw4w9WgXcQ"]);
 
     assert!(Path::new(&env.data_dir().join("ytq.db")).exists());
-    assert!(env.data_dir().join("history").is_dir());
+    assert!(!env.data_dir().join("history").exists());
 }
 
 /// Writes raw history lines into the monthly file.
@@ -1784,9 +1985,8 @@ fn tz_stdout(env: &TestEnv, zone: &str, args: &[&str]) -> String {
 #[test]
 fn data_written_by_chrono_releases_is_still_read_and_updated() {
     let env = TestEnv::new("chrono-data");
-    env.ok(&["add", "aaaaaaaaaa1"]);
-    env.ok(&["add", "bbbbbbbbbb2"]);
-    fs::remove_dir_all(env.data_dir().join("history")).unwrap();
+    let db = legacy_database(&env, 2);
+    seed_legacy_queue(&db, &["aaaaaaaaaa1", "bbbbbbbbbb2"]);
     write_history(
         &env,
         "2025-12",
@@ -1795,7 +1995,6 @@ fn data_written_by_chrono_releases_is_still_read_and_updated() {
             r#"{"timestamp":"2025-12-20T02:50:01.368493Z","action":"Queued","video_id":"bbbbbbbbbb2","time_in_queue_sec":null}"#,
         ],
     );
-    let db = rusqlite::Connection::open(env.data_dir().join("ytq.db")).unwrap();
     db.execute_batch(
         "UPDATE queue SET added_at = '2025-12-20 02:50:01.358692+00:00';
          INSERT INTO metadata (id, title, channel, channel_id, duration, duration_seconds,
@@ -1809,7 +2008,7 @@ fn data_written_by_chrono_releases_is_still_read_and_updated() {
     assert!(list.contains("Old favorite"), "{list}");
     assert!(list.contains("2025-12-20 02:50"), "{list}");
 
-    // Removing reads the old row back and appends to the history beside the old lines.
+    // New events must coexist with events imported from the old format.
     env.ok(&["remove", "bbbbbbbbbb2"]);
     env.ok(&["add", "cccccccccc3"]);
     let stats = utc_stdout(&env, &["stats", "--all-time"]);
@@ -1824,9 +2023,8 @@ fn data_written_by_chrono_releases_is_still_read_and_updated() {
 #[test]
 fn stats_and_list_group_by_the_local_time_zone() {
     let env = TestEnv::new("local-zone");
-    env.ok(&["add", "aaaaaaaaaa1"]);
-    fs::remove_dir_all(env.data_dir().join("history")).unwrap();
-    // Saturday 21:30 in New York in winter, and Tuesday 23:00 there in summer.
+    let db = legacy_database(&env, 2);
+    seed_legacy_queue(&db, &["aaaaaaaaaa1"]);
     write_history(
         &env,
         "2026-03",
@@ -1835,7 +2033,6 @@ fn stats_and_list_group_by_the_local_time_zone() {
             r#"{"timestamp":"2026-07-01T03:00:00Z","action":"Watched","video_id":"bbbbbbbbbb2","time_in_queue_sec":60}"#,
         ],
     );
-    let db = rusqlite::Connection::open(env.data_dir().join("ytq.db")).unwrap();
     db.execute("UPDATE queue SET added_at = '2026-03-01T02:30:00Z'", [])
         .unwrap();
     let zone = "America/New_York";
@@ -2323,10 +2520,11 @@ fn info_json_reports_paths_counts_and_config_without_api_key() {
     );
     assert_eq!(
         default_info["paths"]["history"],
-        env.data_dir().join("history").to_string_lossy().as_ref()
+        default_info["paths"]["database"]
     );
     assert_eq!(default_info["counts"]["queue"], 0);
     assert_eq!(default_info["counts"]["metadata"], 0);
+    assert_eq!(default_info["counts"]["history"], 0);
     assert_eq!(default_info["config"]["mode"], "queue");
     assert_eq!(default_info["config"]["offline"], true);
     assert_eq!(default_info["config"]["api_key_set"], false);
@@ -2337,79 +2535,205 @@ fn info_json_reports_paths_counts_and_config_without_api_key() {
     env.ok(&["config", "youtube_api_key", secret]);
     env.ok(&["add", "aaaaaaaaaa1"]);
 
+    env.ok(&["add", "aaaaaaaaaa1"]);
     let configured_out = env.ok(&["info", "--json"]);
     assert!(!configured_out.contains(secret), "{configured_out}");
     let configured: serde_json::Value = serde_json::from_str(configured_out.trim()).unwrap();
     assert_eq!(configured["counts"]["queue"], 1);
+    assert_eq!(configured["counts"]["history"], 1);
     assert_eq!(configured["config"]["mode"], "stack");
     assert_eq!(configured["config"]["offline"], false);
     assert_eq!(configured["config"]["api_key_set"], true);
 }
 
+const LEGACY_QUEUED: &str = r#"{"timestamp":"2025-01-10T00:00:00Z","action":"Queued","video_id":"dQw4w9WgXcQ","time_in_queue_sec":null}"#;
+const LEGACY_FRACTIONAL: &str = r#"{"timestamp":"2025-01-10T00:00:00.5Z","action":"Queued","video_id":"jNQXAC9IVRw","time_in_queue_sec":null}"#;
+const LEGACY_WATCHED: &str = r#"{"timestamp":"2025-02-02T00:00:00Z","action":"Watched","video_id":"jNQXAC9IVRw","time_in_queue_sec":1987199}"#;
+
+// YTQ-14 keeps the v2 JSON Lines contract and leaves monthly files untouched.
 #[test]
-fn history_json_streams_oldest_first_and_fails_on_malformed_line() {
-    let env = TestEnv::new("history-json");
+fn v2_history_migrates_with_identical_json_and_no_text_writes() {
+    let env = TestEnv::new("v2-history");
+    {
+        let raw = legacy_database(&env, 2);
+        seed_legacy_queue(&raw, &["dQw4w9WgXcQ"]);
+    }
+    write_history(&env, "2025-01", &[LEGACY_FRACTIONAL, LEGACY_QUEUED]);
+    write_history(&env, "2025-02", &[LEGACY_WATCHED]);
+    let expected = format!("{LEGACY_QUEUED}\n{LEGACY_FRACTIONAL}\n{LEGACY_WATCHED}\n");
+    assert_eq!(env.ok(&["history", "--json"]), expected);
+    let info = env.ok(&["info"]);
+    assert!(info.contains("Schema Version: 3"), "{info}");
+    assert!(info.contains("History Rows:  3"), "{info}");
 
-    let empty = env.run(&["history", "--json"]);
-    assert!(empty.status.success());
-    assert!(empty.stdout.is_empty());
-
-    // Place out-of-order timestamps inside one file so filename order alone
-    // cannot produce the asserted chronological sequence.
-    write_history(
-        &env,
-        "2025-01",
-        &[
-            r#"{"timestamp":"2025-01-20T00:00:00Z","action":"Skipped","video_id":"bbbbbbbbbb2","time_in_queue_sec":null}"#,
-            r#"{"timestamp":"2025-01-10T00:00:00Z","action":"Queued","video_id":"aaaaaaaaaa1","time_in_queue_sec":null}"#,
-        ],
-    );
-    write_history(
-        &env,
-        "2025-02",
-        &[
-            r#"{"timestamp":"2025-02-02T00:00:00Z","action":"Watched","video_id":"cccccccccc3","time_in_queue_sec":120}"#,
-        ],
-    );
-
+    env.ok(&["rm", "dQw4w9WgXcQ"]);
     let out = env.ok(&["history", "--json"]);
-    let rows: Vec<serde_json::Value> = out
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(rows.len(), 3, "{out}");
-    assert_eq!(rows[0]["video_id"], "aaaaaaaaaa1");
-    assert_eq!(rows[0]["action"], "Queued");
-    assert!(rows[0]["time_in_queue_sec"].is_null());
-    assert_eq!(rows[1]["video_id"], "bbbbbbbbbb2");
-    assert_eq!(rows[1]["action"], "Skipped");
-    assert_eq!(rows[2]["video_id"], "cccccccccc3");
-    assert_eq!(rows[2]["action"], "Watched");
-    assert_eq!(rows[2]["time_in_queue_sec"], 120);
-
-    // Malformed line fails history --json with exit 1, while stats still tolerates it.
-    write_history(
-        &env,
-        "2025-02",
-        &[
-            r#"{"timestamp":"2025-02-02T00:00:00Z","action":"Watched","video_id":"cccccccccc3","time_in_queue_sec":120}"#,
-            "not valid json",
-        ],
+    assert!(out.starts_with(&expected), "{out}");
+    assert_eq!(out.lines().count(), 4, "{out}");
+    let dir = env.data_dir().join("history");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    assert_eq!(
+        fs::read_to_string(dir.join("2025-01.jsonl")).unwrap(),
+        format!("{LEGACY_FRACTIONAL}\n{LEGACY_QUEUED}\n")
     );
-    let err = env.run(&["history", "--json"]);
-    assert_eq!(err.status.code(), Some(1));
-    assert!(err.stdout.is_empty());
-    let stderr = String::from_utf8(err.stderr).unwrap();
-    assert!(stderr.contains("line 2"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(dir.join("2025-02.jsonl")).unwrap(),
+        format!("{LEGACY_WATCHED}\n")
+    );
+}
 
-    env.ok(&["stats", "--all-time"]);
+fn assert_unmigrated(raw: &rusqlite::Connection) {
+    let version: i32 = raw
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    let history_exists: bool = raw
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'history')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!history_exists);
+    let opening_exists: bool = raw
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('queue') WHERE name = 'opening_at')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!opening_exists);
+    let id: String = raw
+        .query_row("SELECT id FROM queue ORDER BY position", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(id, "dQw4w9WgXcQ");
+}
+
+// YTQ-14 requires every database command to stop before using a partial migration.
+#[test]
+fn malformed_legacy_history_names_file_and_line_and_changes_nothing() {
+    let env = TestEnv::new("malformed-history");
+    let raw = legacy_database(&env, 2);
+    seed_legacy_queue(&raw, &["dQw4w9WgXcQ"]);
+    write_history(&env, "2025-01", &[LEGACY_QUEUED]);
+    for bad in [
+        "not valid json",
+        " ",
+        r#"{"timestamp":"2025-02-02T00:00:00Z","action":"Opened","video_id":"jNQXAC9IVRw"}"#,
+    ] {
+        write_history(&env, "2025-02", &[LEGACY_WATCHED, bad]);
+        let output = env.run(&["history", "--json"]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("2025-02.jsonl line 2"), "{stderr}");
+        assert_unmigrated(&raw);
+        assert_eq!(
+            fs::read_to_string(env.data_dir().join("history/2025-02.jsonl")).unwrap(),
+            format!("{LEGACY_WATCHED}\n{bad}\n")
+        );
+    }
+}
+
+// YTQ-14 requires concurrent first opens to import exactly once.
+#[test]
+fn concurrent_first_opens_import_history_once() {
+    let env = TestEnv::new("concurrent-migration");
+    let raw = legacy_database(&env, 2);
+    seed_legacy_queue(&raw, &["dQw4w9WgXcQ"]);
+    write_history(&env, "2025-01", &[LEGACY_QUEUED]);
+    raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let processes: Vec<_> = (0..8)
+        .map(|i| {
+            env.command()
+                .args(["add", &format!("queuedvid{i:02}")])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    raw.execute_batch("COMMIT").unwrap();
+    for child in processes {
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let out = env.ok(&["history", "--json"]);
+    assert_eq!(out.lines().count(), 9, "{out}");
+    assert_eq!(
+        out.lines().filter(|&line| line == LEGACY_QUEUED).count(),
+        1,
+        "{out}"
+    );
+    let queue = env.ok(&["list", "--json"]);
+    assert_eq!(queue.lines().count(), 9, "{queue}");
+}
+
+// YTQ-14 requires an interrupted import to leave v2 readable and retryable.
+#[test]
+fn killing_the_migration_rolls_it_back_and_the_next_open_retries() {
+    use std::time::{Duration, Instant};
+    let env = TestEnv::new("interrupted-migration");
+    let raw = legacy_database(&env, 2);
+    seed_legacy_queue(&raw, &["dQw4w9WgXcQ"]);
+    let dir = env.data_dir().join("history");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("2025-01.jsonl");
+    let mut lines = String::new();
+    use std::fmt::Write;
+    for seq in 0..100_000 {
+        writeln!(lines, r#"{{"timestamp":"2025-01-10T00:00:00.{seq:06}Z","action":"Queued","video_id":"{seq:011}","time_in_queue_sec":null}}"#).unwrap();
+    }
+    fs::write(&file, &lines).unwrap();
+    raw.busy_timeout(Duration::ZERO).unwrap();
+    let mut child = env
+        .command()
+        .arg("info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The existing WAL library is already configured. A competing writer holds the lock
+    // only during the migration; once seen, kill the CLI before it releases that lock.
+    let start = Instant::now();
+    let locked = loop {
+        match raw.execute_batch("BEGIN IMMEDIATE; ROLLBACK;") {
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::DatabaseBusy =>
+            {
+                break true;
+            }
+            Err(error) => panic!("could not check the migration lock: {error}"),
+            Ok(()) => {}
+        }
+        if start.elapsed() > Duration::from_secs(2) || child.try_wait().unwrap().is_some() {
+            break false;
+        }
+        std::thread::yield_now();
+    };
+    let killed = child.kill();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        locked && killed.is_ok() && !output.status.success(),
+        "{output:?}"
+    );
+    assert_unmigrated(&raw);
+    assert_eq!(fs::read_to_string(&file).unwrap(), lines);
+    let info = env.ok(&["info"]);
+    assert!(info.contains("History Rows:  100000"), "{info}");
 }
 
 #[test]
 fn history_text_prints_empty_message_and_events_oldest_first() {
     let env = TestEnv::new("history-text");
 
-    let empty = env.ok(&["history"]);
+    let empty = TestEnv::new("empty-history").ok(&["history"]);
     assert!(empty.contains("No history events."), "{empty}");
 
     write_history(
@@ -2617,6 +2941,30 @@ fn source_filter_reports_unrecorded_names_with_recorded_list() {
     );
 }
 
+fn reject_history_inserts(env: &TestEnv) {
+    let db = rusqlite::Connection::open(env.data_dir().join("ytq.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_history BEFORE INSERT ON history
+         BEGIN SELECT RAISE(ABORT, 'rejected history event'); END;",
+    )
+    .unwrap();
+}
+
+// YTQ-14 requires a rejected event to undo the associated removal.
+#[test]
+fn rejected_skip_keeps_queue_and_history_unchanged() {
+    let env = TestEnv::new("skip-rollback");
+    env.ok(&["add", "dQw4w9WgXcQ"]);
+    env.ok(&["add", "jNQXAC9IVRw"]);
+    let queue = env.ok(&["list", "--json"]);
+    let history = env.ok(&["history", "--json"]);
+    reject_history_inserts(&env);
+    let error = env.err(&["rm", "dQw4w9WgXcQ"]);
+    assert!(error.contains("rejected history event"), "{error}");
+    assert_eq!(env.ok(&["list", "--json"]), queue);
+    assert_eq!(env.ok(&["history", "--json"]), history);
+}
+
 #[test]
 fn add_rolls_back_new_source_on_history_failure_but_keeps_earlier_source() {
     let env = TestEnv::new("add-source-rollback");
@@ -2625,31 +2973,24 @@ fn add_rolls_back_new_source_on_history_failure_but_keeps_earlier_source() {
     env.ok(&["add", "--source", "tabs", "earlier0001"]);
     env.ok(&["remove", "earlier0001"]);
 
-    // Block the current UTC monthly history file by replacing it with a directory.
-    let now = jiff::tz::TimeZone::UTC
-        .to_datetime(jiff::Timestamp::now())
-        .date();
-    let history_file =
-        env.data_dir()
-            .join("history")
-            .join(format!("{}-{:02}.jsonl", now.year(), now.month()));
-    let _ = fs::remove_file(&history_file);
-    fs::create_dir_all(&history_file).unwrap();
+    let history = env.ok(&["history", "--json"]);
+    reject_history_inserts(&env);
 
     // A brand-new video whose history write fails must roll back both queue and video_source.
     let err_new = env.err(&["add", "--source", "channel", "brandnew001"]);
-    assert!(err_new.contains("failed to open"), "{err_new}");
+    assert!(err_new.contains("rejected history event"), "{err_new}");
     assert_eq!(query_video_source(&env, "brandnew001"), None);
 
     // Re-adding `earlier0001` also fails on history write, rolls back the queue
     // insert, and preserves its earlier `tabs` source.
     let err_readd = env.err(&["add", "--source", "channel", "earlier0001"]);
-    assert!(err_readd.contains("failed to open"), "{err_readd}");
+    assert!(err_readd.contains("rejected history event"), "{err_readd}");
     assert_eq!(
         query_video_source(&env, "earlier0001").as_deref(),
         Some("tabs")
     );
     assert!(env.ok(&["list"]).contains("Queue is empty"));
+    assert_eq!(env.ok(&["history", "--json"]), history);
 }
 
 #[cfg(target_os = "linux")]

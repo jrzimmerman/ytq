@@ -45,6 +45,8 @@ enum Commands {
     },
 
     /// Open the next matching video and remove it from the queue
+    ///
+    /// Automatic selection skips videos marked as opening in the last 60 seconds.
     #[command(
         alias = "n",
         alias = "p",
@@ -55,7 +57,7 @@ enum Commands {
         visible_alias = "open"
     )]
     Next {
-        /// Video ID or URL to open a specific video (uses queue/stack mode if omitted)
+        /// Specific video ID or URL; bypasses the opening mark
         target: Option<String>,
 
         #[command(flatten)]
@@ -183,7 +185,7 @@ enum Commands {
         value: String,
     },
 
-    /// Show data file locations
+    /// Show data paths and counts for queue, metadata, and history
     #[command(alias = "i")]
     Info {
         /// Output paths, counts, and config as JSON
@@ -191,7 +193,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Show queue event history, oldest first
+    /// Show queue event history from SQLite, oldest first
     History {
         /// Output events as JSON Lines (one object per line)
         #[arg(long)]
@@ -235,6 +237,8 @@ enum Commands {
     },
 
     /// Open a random matching video and remove it from the queue
+    ///
+    /// Skips videos marked as opening in the last 60 seconds.
     #[command(alias = "r", alias = "lucky")]
     Random {
         #[command(flatten)]
