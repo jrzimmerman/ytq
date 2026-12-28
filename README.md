@@ -72,6 +72,7 @@ ytq random
 | Command | Shortcut | Aliases | Description |
 |---------|----------|---------|-------------|
 | `ytq add <input>` | `a` | | Add video. Accepts URLs, IDs, or `-` to read one per line from stdin. Supports `--json` and optional `--source NAME`. |
+| `ytq source import` | | | Record sources for videos from JSON Lines on stdin. See [Importing Sources](#importing-sources). |
 | `ytq next [target]` | `n`, `p`, `w`, `o` | `play`, `watch`, `open` | Open & pop the next matching video. Supports source, category, channel, and duration filters. |
 | `ytq random` | `r` | `lucky` | Open & pop a random matching video. Supports the same filters as `next`. |
 | `ytq search [query]` | | | Search cached titles, channels, and IDs. Supports the same filters, `--limit N` (default 20), `--all`, and `--json`. |
@@ -131,7 +132,7 @@ Shared filters for `list`, `peek`, `search`, `next` (including `play`/`watch`/`o
 | `--channel CHANNEL` | Case-insensitive literal substring of the cached channel name. |
 | `--max-duration DURATION` | Inclusive duration ceiling. Accepts positive whole numbers with `s`, `m`, or `h`, such as `90s`, `10m`, `30m`, or `1h`. |
 | `--min-duration DURATION` | Inclusive duration floor, in the same format. Combine it with `--max-duration` for a range; a minimum above the maximum is an error. |
-| `--source NAME[,NAME...]` | Comma-separated source names recorded with `ytq add --source NAME`. Use `unknown` for videos with no recorded source. Names are 1–32 characters of `a-z`, `0-9`, `-`, and `_` (lowercased); `unknown` is reserved on `add`. Each video keeps its earliest recorded source, even after leaving the queue. An unrecorded name fails and lists the recorded sources. |
+| `--source NAME[,NAME...]` | Comma-separated source names recorded with `ytq add --source NAME` or `ytq source import`. Use `unknown` for videos with no recorded source. Names are 1–32 characters of `a-z`, `0-9`, `-`, and `_` (lowercased); `unknown` is reserved on `add`. Each video keeps its earliest recorded source, even after leaving the queue. An unrecorded name fails and lists the recorded sources. |
 
 All supplied filters must match. Missing/unavailable metadata cannot satisfy a
 metadata constraint, and zero/unknown durations cannot satisfy a time budget.
@@ -163,6 +164,50 @@ When `--limit` or `search`'s default cap hides results, a notice goes to stderr,
 so redirected output holds only the table. Bare `peek` and `peek N` stay silent,
 since seeing just the next few is what they are for. `list --limit N` keeps the
 full count in its header.
+
+### Importing Sources
+
+`ytq source import` labels videos that were added without `--source`. It reads
+one JSON object per line from stdin:
+
+```json
+{"id":"dQw4w9WgXcQ","source":"tabs","at":"2026-01-15T12:00:00Z"}
+```
+
+`id` is an 11-character video ID, `source` follows the `ytq add --source` naming
+rules, and `at` is an RFC 3339 timestamp saying when that source added the video.
+
+- Each video keeps the source with the earliest `at`, whether that is already
+  recorded or in the input. When times are equal, the recorded source stays, and
+  otherwise the first line wins.
+- Every line is checked before anything is written. A bad line stops the import
+  with exit status 1 and an error naming its line number. Blank lines are skipped.
+- It prints how many videos it labeled and how many it left unchanged because they
+  already had a source from the same time or earlier. Repeating an import is safe.
+- It only records sources. It never adds videos to the queue, and it also labels
+  videos that already left it.
+
+ytq does not read other tools' files itself. These commands turn
+[youtube-tab-manager](https://github.com/jrzimmerman/youtube-tab-manager) records
+into import lines with [jq](https://jqlang.org/), in any order. Run the last two
+from the youtube-tab-manager folder:
+
+```bash
+# Seeded videos, each with the seeder's own source name
+jq -c 'select(.video_id and .outcome == "added")
+  | {id: .video_id, source, at: .ts}' \
+  ~/.local/share/youtube-tab-manager/seed-ledger.jsonl | ytq source import
+
+# Videos saved from browser tabs; fromjson? skips lines cut off mid-write
+cat logs/session_*.jsonl | jq -cR 'fromjson?
+  | select(.event == "add" and .result == "added" and .status == "success")
+  | {id: .video_id, source: "tabs", at: .timestamp}' | ytq source import
+
+# Videos imported from Google Takeout
+cat logs/import_*.jsonl | jq -cR 'fromjson?
+  | select(.event == "add" and .result == "added" and .status == "success")
+  | {id: .video_id, source: "takeout", at: .timestamp}' | ytq source import
+```
 
 ### Exit Codes
 

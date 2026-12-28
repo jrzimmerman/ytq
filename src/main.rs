@@ -38,6 +38,12 @@ enum Commands {
         source: Option<String>,
     },
 
+    /// Manage where videos came from
+    Source {
+        #[command(subcommand)]
+        command: SourceCommands,
+    },
+
     /// Open the next matching video and remove it from the queue
     #[command(
         alias = "n",
@@ -236,6 +242,18 @@ enum Commands {
     },
 }
 
+#[derive(Subcommand)]
+enum SourceCommands {
+    /// Record sources from JSON Lines on stdin, keeping the earliest per video
+    ///
+    /// Each line is {"id": VIDEO_ID, "source": NAME, "at": TIMESTAMP}, with an
+    /// RFC 3339 timestamp such as 2026-01-15T12:00:00Z. Every line is checked
+    /// first: a bad line stops the import with nothing written. Videos are never
+    /// added to the queue.
+    #[command(verbatim_doc_comment)]
+    Import,
+}
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("{} {e:#}", "error:".red());
@@ -259,6 +277,9 @@ fn run() -> Result<()> {
             json,
             source,
         } => commands::add(&input, json, source.as_deref()),
+        Commands::Source {
+            command: SourceCommands::Import,
+        } => commands::source_import(),
         Commands::Next { target, selection } => commands::next(target.as_deref(), &selection),
         Commands::Search {
             query,

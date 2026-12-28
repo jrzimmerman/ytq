@@ -9,7 +9,8 @@ use crate::youtube_api;
 use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use rusqlite::{
-    Connection, OptionalExtension, ToSql, TransactionBehavior, functions::FunctionFlags, params,
+    Connection, OptionalExtension, ToSql, Transaction, TransactionBehavior,
+    functions::FunctionFlags, params,
 };
 
 pub enum SelectionOrder {
@@ -129,6 +130,18 @@ const CURRENT_SCHEMA_VERSION: i32 = MIGRATIONS[MIGRATIONS.len() - 1].0;
 pub struct AddOutcome {
     pub queued: bool,
     pub source_recorded: bool,
+}
+
+/// One video's source as read from an import line.
+pub struct SourceLabel {
+    pub source: String,
+    pub recorded_at: Timestamp,
+}
+
+/// Per-video counts from [`Db::import_sources`].
+pub struct SourceImportOutcome {
+    pub labeled: usize,
+    pub kept: usize,
 }
 
 /// Wrapper around a SQLite connection holding the ytq queue and metadata tables.
@@ -308,6 +321,45 @@ impl Db {
         self.conn
             .execute("DELETE FROM video_source WHERE id = ?1", params![id])?;
         Ok(())
+    }
+
+    /// Records each video's source in one transaction, replacing a recorded
+    /// source only when the imported time is strictly earlier.
+    pub fn import_sources(
+        &self,
+        labels: &HashMap<String, SourceLabel>,
+    ) -> Result<SourceImportOutcome> {
+        // The import reads before it writes. A deferred transaction would fail
+        // at once, ignoring the busy timeout, if another ytq committed between.
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .context("failed to begin source import transaction")?;
+        let mut outcome = SourceImportOutcome {
+            labeled: 0,
+            kept: 0,
+        };
+        {
+            let mut select = tx.prepare("SELECT recorded_at FROM video_source WHERE id = ?1")?;
+            let mut upsert = tx.prepare(
+                "INSERT INTO video_source (id, source, recorded_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                    source = excluded.source, \
+                    recorded_at = excluded.recorded_at",
+            )?;
+            for (id, label) in labels {
+                // Compared as timestamps, not in SQL: stored text has a variable
+                // number of fractional digits, so "05.5Z" sorts before "05Z".
+                let recorded_at: Option<Timestamp> =
+                    select.query_row(params![id], |row| row.get(0)).optional()?;
+                if recorded_at.is_some_and(|recorded_at| recorded_at <= label.recorded_at) {
+                    outcome.kept += 1;
+                    continue;
+                }
+                upsert.execute(params![id, label.source, label.recorded_at])?;
+                outcome.labeled += 1;
+            }
+        }
+        tx.commit().context("failed to commit source import")?;
+        Ok(outcome)
     }
 
     /// Returns all distinct recorded source names, sorted alphabetically.
