@@ -189,8 +189,8 @@ rules, and `at` is an RFC 3339 timestamp saying when that source added the video
 
 ytq does not read other tools' files itself. These commands turn
 [youtube-tab-manager](https://github.com/jrzimmerman/youtube-tab-manager) records
-into import lines with [jq](https://jqlang.org/), in any order. Run the last two
-from the youtube-tab-manager folder:
+into import lines with [jq](https://jqlang.org/), in any order. Run the log
+commands from the youtube-tab-manager folder:
 
 ```bash
 # Seeded videos, each with the seeder's own source name
@@ -198,15 +198,18 @@ jq -c 'select(.video_id and .outcome == "added")
   | {id: .video_id, source, at: .ts}' \
   ~/.local/share/youtube-tab-manager/seed-ledger.jsonl | ytq source import
 
-# Videos saved from browser tabs; fromjson? skips lines cut off mid-write
-cat logs/session_*.jsonl | jq -cR 'fromjson?
-  | select(.event == "add" and .result == "added" and .status == "success")
-  | {id: .video_id, source: "tabs", at: .timestamp}' | ytq source import
-
-# Videos imported from Google Takeout
-cat logs/import_*.jsonl | jq -cR 'fromjson?
-  | select(.event == "add" and .result == "added" and .status == "success")
-  | {id: .video_id, source: "takeout", at: .timestamp}' | ytq source import
+# Tab manager and Takeout logs. Dry runs also log "added", so keep only adds from
+# sessions that started with dry_run "false"; fromjson? skips malformed lines.
+live_adds() {
+  jq -cRn --arg source "$1" 'foreach (inputs | fromjson? | objects) as $row ({};
+    if $row.event == "session_start" and $row.dry_run == "false"
+    then .[$row.session_id] = true else . end;
+    select(.[$row.session_id] and $row.event == "add"
+      and $row.result == "added" and $row.status == "success")
+    | {id: $row.video_id, source: $source, at: $row.timestamp})'
+}
+cat logs/session_*.jsonl | live_adds tabs | ytq source import
+cat logs/import_*.jsonl | live_adds takeout | ytq source import
 ```
 
 ### Exit Codes

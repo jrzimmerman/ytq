@@ -2827,10 +2827,6 @@ fn all_video_sources(env: &TestEnv) -> Vec<(String, String)> {
         .unwrap()
 }
 
-// Intent for the `source_import_*` tests: the approved source backfill plan.
-// The import keeps the earliest time per video, a bad line writes nothing, and
-// the counts are per video.
-
 #[test]
 fn source_import_keeps_the_earliest_time_per_video() {
     let env = TestEnv::new("source-import-earliest");
