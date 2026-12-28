@@ -435,8 +435,10 @@ browser handoff, not completed playback.
 The first database open with schema version 3 imports legacy `history/*.jsonl`
 in one transaction. A malformed line stops the command and identifies the file
 and line; correct the line and retry. The migration changes no legacy files,
-and new events are written only to SQLite. Back up `ytq.db` to preserve both
-queue and history. Older ytq versions cannot open the migrated database.
+and new events are written only to SQLite. To back up both queue and history,
+stop all ytq processes and copy `ytq.db` and its `ytq.db-wal` file, if present,
+together. Alternatively, use SQLite's `.backup` command to create a consistent
+backup. Older ytq versions cannot open the migrated database.
 
 `config.json` can hold your API key, so it is created with owner-only permissions (`0600`) on Unix. Both `config.json` and `categories.json` are written atomically — a crash mid-write leaves the previous file intact rather than truncating it.
 

@@ -345,8 +345,7 @@ pub fn next(target: Option<&str>, selection: &SelectionArgs) -> Result<()> {
             }
             bail!("video with ID '{id}' not found in queue");
         }
-        print_no_matches(&db)?;
-        return Ok(());
+        return print_no_opening_candidate(&db, &selection);
     };
 
     open_and_record_watch(&db, opened)?;
@@ -363,13 +362,14 @@ fn open_and_record_watch(db: &Db, opened: OpeningVideo) -> Result<()> {
         })?;
         output::exit_on_write_error(error);
     }
+    let timestamp = Timestamp::now();
     if let Err(error) = open::that(url) {
         db.clear_opening(&opened).with_context(|| {
             format!("failed to clear opening mark after browser launch failed: {error}")
         })?;
         return Err(error).context("failed to launch browser");
     }
-    db.record_open(&opened)
+    db.record_open(&opened, timestamp)
 }
 
 pub fn remove(target: &str) -> Result<()> {
@@ -397,6 +397,16 @@ fn selection_order(mode: Mode) -> SelectionOrder {
         Mode::Queue => SelectionOrder::Queue,
         Mode::Stack => SelectionOrder::Stack,
     }
+}
+
+fn print_no_opening_candidate(db: &Db, selection: &Selection) -> Result<()> {
+    if let Some(id) = db.matching_opening_id(selection)? {
+        outln!(
+            "Video {id} is being opened. If it stays queued, it will become available within 60 seconds. Run `ytq next {id}` to open it now."
+        );
+        return Ok(());
+    }
+    print_no_matches(db)
 }
 
 fn print_no_matches(db: &Db) -> Result<()> {
@@ -1191,8 +1201,7 @@ pub fn random(selection: &SelectionArgs) -> Result<()> {
     let video = db.claim_matching(&selection, SelectionOrder::Random, None)?;
 
     let Some(opened) = video else {
-        print_no_matches(&db)?;
-        return Ok(());
+        return print_no_opening_candidate(&db, &selection);
     };
 
     open_and_record_watch(&db, opened)?;

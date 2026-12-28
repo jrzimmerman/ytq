@@ -48,6 +48,8 @@ const SELECTION_WHERE: &str = "
          OR COALESCE(vs.source, 'unknown') IN (SELECT value FROM json_each(:sources)))
 ";
 
+const RECENT_OPENING: &str = "q.opening_at > unixepoch() - 60";
+
 /// Binds `SELECTION_WHERE`. Every statement using it binds through here, so a
 /// filter cannot be wired up on one command and missed on another.
 fn selection_params<'a>(
@@ -158,6 +160,7 @@ pub struct Db {
 pub struct OpeningVideo {
     pub video: Video,
     opening_at: i64,
+    // Legacy timestamps can parse successfully without round-tripping to the same SQL text.
     stored_added_at: String,
 }
 
@@ -424,23 +427,22 @@ impl Db {
         Ok(())
     }
 
-    pub fn record_open(&self, opened: &OpeningVideo) -> Result<()> {
+    pub fn record_open(&self, opened: &OpeningVideo, timestamp: Timestamp) -> Result<()> {
         let tx = self.queue_transaction()?;
         let video = &opened.video;
         // The original row may have been removed and re-added while the launcher ran.
         let removed = tx.execute(
-            "DELETE FROM queue WHERE id = ?1 AND added_at = ?2 AND opening_at = ?3",
-            params![video.id, opened.stored_added_at, opened.opening_at],
+            "DELETE FROM queue WHERE id = ?1 AND added_at = ?2",
+            params![video.id, opened.stored_added_at],
         )?;
         if removed != 1 {
             bail!(
-                "opening reservation for '{}' no longer matches the queue",
+                "opened video '{}' no longer matches the queue entry",
                 video.id
             );
         }
-        let now = Timestamp::now();
-        let seconds = now.duration_since(video.added_at).as_secs().max(0);
-        insert_event(&tx, now, Action::Watched, &video.id, Some(seconds))?;
+        let seconds = timestamp.duration_since(video.added_at).as_secs().max(0);
+        insert_event(&tx, timestamp, Action::Watched, &video.id, Some(seconds))?;
         tx.commit().context("failed to commit opened video")?;
         Ok(())
     }
@@ -489,7 +491,7 @@ impl Db {
                 SELECT q.id FROM queue q
                 LEFT JOIN metadata m ON m.id = q.id
                 LEFT JOIN video_source vs ON vs.id = q.id
-                WHERE (:target IS NOT NULL OR q.opening_at IS NULL OR q.opening_at <= unixepoch() - 60)
+                WHERE (:target IS NOT NULL OR q.opening_at IS NULL OR NOT ({RECENT_OPENING}))
                     AND {SELECTION_WHERE} ORDER BY {} LIMIT 1
              ) RETURNING id, url, added_at, opening_at",
             order.sql()
@@ -513,6 +515,22 @@ impl Db {
         // Step through SQLITE_DONE to surface a commit failure before opening the URL.
         rows.next()?;
         Ok(opened)
+    }
+
+    pub fn matching_opening_id(&self, selection: &Selection) -> Result<Option<String>> {
+        let sql = format!(
+            "SELECT q.id FROM queue q
+             LEFT JOIN metadata m ON m.id = q.id
+             LEFT JOIN video_source vs ON vs.id = q.id
+             WHERE {RECENT_OPENING} AND {SELECTION_WHERE}
+             ORDER BY q.position LIMIT 1"
+        );
+        self.conn
+            .query_row(&sql, selection_params(selection, &None).as_slice(), |row| {
+                row.get(0)
+            })
+            .optional()
+            .context("failed to look up videos being opened")
     }
 
     pub fn load_history(&self) -> Result<Vec<Event>> {
@@ -690,10 +708,6 @@ fn row_to_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<VideoMeta> {
     })
 }
 
-// ---------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------
-
 fn insert_event(
     conn: &Connection,
     timestamp: Timestamp,
@@ -734,6 +748,10 @@ fn import_history(tx: &Transaction<'_>, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -749,7 +767,7 @@ mod tests {
     ) -> Result<Option<OpeningVideo>> {
         let opened = db.claim_matching(selection, order, target)?;
         if let Some(opened) = &opened {
-            db.record_open(opened)?;
+            db.record_open(opened, Timestamp::now())?;
         }
         Ok(opened)
     }
@@ -1136,6 +1154,27 @@ mod tests {
             .unwrap();
         assert_eq!(opened.video.id, "aaaaaaaaaa1");
         assert_eq!(db.queue_len().unwrap(), 2);
+    }
+
+    #[test]
+    fn open_removes_a_queue_row_with_a_legacy_timestamp() {
+        let db = Db::open_in_memory().unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO queue (id, url, added_at, position) VALUES (?1, ?2, ?3, 1)",
+                params![
+                    "dQw4w9WgXcQ",
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    "2025-12-20 02:50:01.358692+00:00"
+                ],
+            )
+            .unwrap();
+        let opened = claim_and_record(&db, &Selection::default(), SelectionOrder::Queue, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened.video.id, "dQw4w9WgXcQ");
+        assert!(db.queue_ids().unwrap().is_empty());
+        assert_eq!(db.load_history().unwrap()[0].action, Action::Watched);
     }
 
     #[test]

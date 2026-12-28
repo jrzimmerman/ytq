@@ -304,7 +304,7 @@ impl PausedLauncher {
         command_with_launchers(
             env,
             &format!(
-                "#!/bin/bash\nexec 3<>/dev/tcp/127.0.0.1/{} || exit 1\nprintf '%s\\n' \"$1\" >&3\nread -r release <&3\n",
+                "#!/bin/bash\n[ \"${{0##*/}}\" = xdg-open ] || exit 1\nexec 3<>/dev/tcp/127.0.0.1/{} || exit 1\nprintf '%s\\n' \"$1\" >&3\nread -r release <&3\n",
                 self.0.local_addr().unwrap().port(),
             ),
         )
@@ -334,7 +334,6 @@ impl PausedLauncher {
     }
 }
 
-// YTQ-14 requires Ctrl-C and process death during the launcher handoff to keep order.
 #[cfg(target_os = "linux")]
 #[test]
 fn interrupted_next_preserves_position_and_only_temporarily_holds_the_row() {
@@ -369,12 +368,20 @@ fn interrupted_next_preserves_position_and_only_temporarily_holds_the_row() {
         assert_eq!(env.ok(&["list", "--json"]), queue);
         assert_eq!(env.ok(&["history", "--json"]), history);
 
-        let skipped = browser_command(&env, true)
-            .args(["next", "--source", "tabs"])
-            .output()
-            .unwrap();
-        assert!(skipped.status.success());
-        assert!(String::from_utf8_lossy(&skipped.stdout).contains("No matching videos"));
+        for command in ["next", "random"] {
+            let held = browser_command(&env, true)
+                .args([command, "--source", "tabs"])
+                .output()
+                .unwrap();
+            assert!(held.status.success(), "{held:?}");
+            let text = String::from_utf8(held.stdout).unwrap();
+            assert!(
+                text.contains(&format!("Video {first} is being opened")),
+                "{text}"
+            );
+            assert!(text.contains("within 60 seconds"), "{text}");
+            assert!(text.contains(&format!("ytq next {first}")), "{text}");
+        }
         if signal == "KILL" {
             let db = rusqlite::Connection::open(env.data_dir().join("ytq.db")).unwrap();
             assert_eq!(
@@ -401,7 +408,6 @@ fn interrupted_next_preserves_position_and_only_temporarily_holds_the_row() {
     }
 }
 
-// YTQ-14 requires simultaneous automatic opens to claim different videos.
 #[cfg(target_os = "linux")]
 #[test]
 fn simultaneous_next_commands_open_different_videos() {
@@ -430,7 +436,44 @@ fn simultaneous_next_commands_open_different_videos() {
     assert_eq!(history.matches("\"Watched\"").count(), 2, "{history}");
 }
 
-// YTQ-14 requires a launched video to stay queued if Watched cannot be saved.
+#[cfg(target_os = "linux")]
+#[test]
+fn successful_open_survives_a_failed_explicit_retry() {
+    use std::io::Write;
+    let env = TestEnv::new("remarked-open");
+    let id = "dQw4w9WgXcQ";
+    env.ok(&["add", id]);
+    let launcher = PausedLauncher::new();
+    let mut command = launcher.command(&env);
+    command
+        .arg("next")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let first = command.spawn().unwrap();
+    let (url, mut launch) = launcher.accept();
+    assert_eq!(url, video_url(id));
+    let launcher_received_at = jiff::Timestamp::now();
+
+    let retry = command.arg(id).spawn().unwrap();
+    let (url, failing_launch) = launcher.accept();
+    assert_eq!(url, video_url(id));
+    drop(failing_launch);
+    let retry = retry.wait_with_output().unwrap();
+    assert_eq!(retry.status.code(), Some(1), "{retry:?}");
+    assert!(String::from_utf8_lossy(&retry.stderr).contains("failed to launch browser"));
+
+    launch.write_all(b"released\n").unwrap();
+    let first = first.wait_with_output().unwrap();
+    assert!(first.status.success(), "{first:?}");
+    assert!(env.ok(&["list", "--json"]).is_empty());
+    let history = env.ok(&["history", "--json"]);
+    assert_eq!(history.matches("\"Watched\"").count(), 1, "{history}");
+    let watched: serde_json::Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+    assert_eq!(watched["action"], "Watched");
+    let timestamp: jiff::Timestamp = watched["timestamp"].as_str().unwrap().parse().unwrap();
+    assert!(timestamp <= launcher_received_at, "{history}");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn rejected_watch_keeps_queue_and_history_unchanged() {
@@ -2550,7 +2593,6 @@ const LEGACY_QUEUED: &str = r#"{"timestamp":"2025-01-10T00:00:00Z","action":"Que
 const LEGACY_FRACTIONAL: &str = r#"{"timestamp":"2025-01-10T00:00:00.5Z","action":"Queued","video_id":"jNQXAC9IVRw","time_in_queue_sec":null}"#;
 const LEGACY_WATCHED: &str = r#"{"timestamp":"2025-02-02T00:00:00Z","action":"Watched","video_id":"jNQXAC9IVRw","time_in_queue_sec":1987199}"#;
 
-// YTQ-14 keeps the v2 JSON Lines contract and leaves monthly files untouched.
 #[test]
 fn v2_history_migrates_with_identical_json_and_no_text_writes() {
     let env = TestEnv::new("v2-history");
@@ -2558,7 +2600,7 @@ fn v2_history_migrates_with_identical_json_and_no_text_writes() {
         let raw = legacy_database(&env, 2);
         seed_legacy_queue(&raw, &["dQw4w9WgXcQ"]);
     }
-    write_history(&env, "2025-01", &[LEGACY_FRACTIONAL, LEGACY_QUEUED]);
+    write_history(&env, "2025-01", &[LEGACY_FRACTIONAL, " ", LEGACY_QUEUED]);
     write_history(&env, "2025-02", &[LEGACY_WATCHED]);
     let expected = format!("{LEGACY_QUEUED}\n{LEGACY_FRACTIONAL}\n{LEGACY_WATCHED}\n");
     assert_eq!(env.ok(&["history", "--json"]), expected);
@@ -2574,7 +2616,7 @@ fn v2_history_migrates_with_identical_json_and_no_text_writes() {
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
     assert_eq!(
         fs::read_to_string(dir.join("2025-01.jsonl")).unwrap(),
-        format!("{LEGACY_FRACTIONAL}\n{LEGACY_QUEUED}\n")
+        format!("{LEGACY_FRACTIONAL}\n \n{LEGACY_QUEUED}\n")
     );
     assert_eq!(
         fs::read_to_string(dir.join("2025-02.jsonl")).unwrap(),
@@ -2611,7 +2653,6 @@ fn assert_unmigrated(raw: &rusqlite::Connection) {
     assert_eq!(id, "dQw4w9WgXcQ");
 }
 
-// YTQ-14 requires every database command to stop before using a partial migration.
 #[test]
 fn malformed_legacy_history_names_file_and_line_and_changes_nothing() {
     let env = TestEnv::new("malformed-history");
@@ -2620,7 +2661,6 @@ fn malformed_legacy_history_names_file_and_line_and_changes_nothing() {
     write_history(&env, "2025-01", &[LEGACY_QUEUED]);
     for bad in [
         "not valid json",
-        " ",
         r#"{"timestamp":"2025-02-02T00:00:00Z","action":"Opened","video_id":"jNQXAC9IVRw"}"#,
     ] {
         write_history(&env, "2025-02", &[LEGACY_WATCHED, bad]);
@@ -2637,7 +2677,6 @@ fn malformed_legacy_history_names_file_and_line_and_changes_nothing() {
     }
 }
 
-// YTQ-14 requires concurrent first opens to import exactly once.
 #[test]
 fn concurrent_first_opens_import_history_once() {
     let env = TestEnv::new("concurrent-migration");
@@ -2675,7 +2714,6 @@ fn concurrent_first_opens_import_history_once() {
     assert_eq!(queue.lines().count(), 9, "{queue}");
 }
 
-// YTQ-14 requires an interrupted import to leave v2 readable and retryable.
 #[test]
 fn killing_the_migration_rolls_it_back_and_the_next_open_retries() {
     use std::time::{Duration, Instant};
@@ -2950,7 +2988,6 @@ fn reject_history_inserts(env: &TestEnv) {
     .unwrap();
 }
 
-// YTQ-14 requires a rejected event to undo the associated removal.
 #[test]
 fn rejected_skip_keeps_queue_and_history_unchanged() {
     let env = TestEnv::new("skip-rollback");

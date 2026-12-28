@@ -57,7 +57,8 @@ enum Commands {
         visible_alias = "open"
     )]
     Next {
-        /// Specific video ID or URL; bypasses the opening mark
+        /// Video ID or URL to open a specific video, even within the 60-second hold
+        /// (uses queue/stack mode if omitted)
         target: Option<String>,
 
         #[command(flatten)]

@@ -62,6 +62,9 @@ pub fn read_legacy_history(history_dir: &Path) -> Result<Vec<Event>> {
         for (index, line) in reader.lines().enumerate() {
             let line = line
                 .with_context(|| format!("failed to read {} line {}", path.display(), index + 1))?;
+            if line.trim().is_empty() {
+                continue;
+            }
             let event = serde_json::from_str(&line).with_context(|| {
                 format!(
                     "invalid history event in {} line {}",
