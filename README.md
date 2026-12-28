@@ -249,7 +249,7 @@ Output shapes:
   `status` set to `"added"` or `"already_queued"`. Text-only hints are omitted.
 - `ytq add -` (with or without `--json`, and optionally `--source NAME`): reads
   one URL or video ID per line from stdin, skipping blank lines, and emits one
-  result per line in input order after saving to SQLite and history. When
+  result per line in input order after committing the queue row and event together. When
   `--source NAME` is given, it is recorded for every newly queued video in the
   batch that does not already have a source. Invalid lines get `"status":"invalid"`
   with an `"error"` message while later lines continue; the command exits with
@@ -263,11 +263,11 @@ Output shapes:
   `"kept"`) per requested video as each API batch is saved, so a failure partway
   keeps the saved lines on stdout before exiting 1 with an error on stderr.
 - `ytq info --json`: prints one JSON object with `paths` (`config`, `database`,
-  `categories`, `history`), `counts` (`queue`, `metadata`), and `config` (`mode`,
-  `offline`, `api_key_set`). The API key itself is never printed.
+  `categories`, `history`), `counts` (`queue`, `metadata`, `history`), and `config`
+  (`mode`, `offline`, `api_key_set`). Both `database` and `history` point to
+  `ytq.db`. The API key itself is never printed.
 - `ytq history --json`: streams every history event (`timestamp`, `action`,
-  `video_id`, `time_in_queue_sec`) oldest first. Unlike `stats`, it exits 1 on a
-  malformed history line.
+  `video_id`, `time_in_queue_sec`) from SQLite, oldest first.
 
 Errors that stop a command stay plain text on stderr with exit status 1.
 
@@ -421,11 +421,24 @@ ytq uses platform-specific paths for data storage. Run `ytq info` to see where y
 | File | Purpose |
 |------|---------|
 | `config.json` | User configuration (mode, offline, API key) |
-| `ytq.db` | SQLite database holding the queue, metadata, and video source tables |
+| `ytq.db` | SQLite database holding the queue, metadata, video sources, and event history |
 | `categories.json` | YouTube video category lookup table |
-| `history/*.jsonl` | Event history logs (partitioned by month) |
+| `history/*.jsonl` | Legacy monthly logs; kept unchanged after import |
 
-Queue and metadata are read exclusively from `ytq.db`.
+Queue changes and their events now commit together in `ytq.db`. `next` and
+`random` keep the video in place while the browser launches. If the launch fails
+or ytq is interrupted before the final commit, the video stays queued with no
+`Watched` event. Automatic selection skips an interrupted opening for up to 60
+seconds; `ytq next ID` can retry it immediately. `Watched` records a successful
+browser handoff, not completed playback.
+
+The first database open with schema version 3 imports legacy `history/*.jsonl`
+in one transaction. A malformed line stops the command and identifies the file
+and line; correct the line and retry. The migration changes no legacy files,
+and new events are written only to SQLite. To back up both queue and history,
+stop all ytq processes and copy `ytq.db` and its `ytq.db-wal` file, if present,
+together. Alternatively, use SQLite's `.backup` command to create a consistent
+backup. Older ytq versions cannot open the migrated database.
 
 `config.json` can hold your API key, so it is created with owner-only permissions (`0600`) on Unix. Both `config.json` and `categories.json` are written atomically — a crash mid-write leaves the previous file intact rather than truncating it.
 
@@ -436,7 +449,7 @@ Two environment variables override the platform defaults. They are useful for sa
 | Variable | Overrides |
 |----------|-----------|
 | `YTQ_CONFIG_DIR` | Directory holding `config.json` |
-| `YTQ_DATA_DIR` | Directory holding `ytq.db`, `categories.json`, and `history/` |
+| `YTQ_DATA_DIR` | Directory holding `ytq.db`, `categories.json`, and any legacy `history/` |
 
 ```bash
 # Run against a scratch queue without touching your real one

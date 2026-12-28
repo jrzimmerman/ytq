@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::models::{Video, VideoMeta};
+use crate::models::{Action, Event, Video, VideoMeta};
 use crate::selection::Selection;
-use crate::youtube_api;
+use crate::{store, youtube_api};
 
 use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
@@ -47,6 +47,8 @@ const SELECTION_WHERE: &str = "
     AND (:sources IS NULL
          OR COALESCE(vs.source, 'unknown') IN (SELECT value FROM json_each(:sources)))
 ";
+
+const RECENT_OPENING: &str = "q.opening_at > unixepoch() - 60";
 
 /// Binds `SELECTION_WHERE`. Every statement using it binds through here, so a
 /// filter cannot be wired up on one command and missed on another.
@@ -121,16 +123,22 @@ CREATE TABLE IF NOT EXISTS video_source (
 CREATE INDEX IF NOT EXISTS idx_video_source_source ON video_source(source);
 "#,
     ),
+    (
+        3,
+        r#"
+CREATE TABLE history (
+    seq INTEGER PRIMARY KEY,
+    timestamp TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('Queued','Watched','Skipped')),
+    video_id TEXT NOT NULL,
+    time_in_queue_sec INTEGER
+);
+ALTER TABLE queue ADD COLUMN opening_at INTEGER;
+"#,
+    ),
 ];
 
 const CURRENT_SCHEMA_VERSION: i32 = MIGRATIONS[MIGRATIONS.len() - 1].0;
-
-/// Result of adding a video to the queue, including whether a new
-/// `video_source` row was inserted (used to roll back cleanly on history failure).
-pub struct AddOutcome {
-    pub queued: bool,
-    pub source_recorded: bool,
-}
 
 /// One video's source as read from an import line.
 pub struct SourceLabel {
@@ -144,16 +152,16 @@ pub struct SourceImportOutcome {
     pub kept: usize,
 }
 
-/// Wrapper around a SQLite connection holding the ytq queue and metadata tables.
+/// Wrapper around a SQLite connection holding the ytq library.
 pub struct Db {
     conn: Connection,
 }
 
-/// A queue row removed by a command, including enough information to restore
-/// its original ordering if a subsequent history write fails.
-pub struct RemovedVideo {
+pub struct OpeningVideo {
     pub video: Video,
-    position: i64,
+    opening_at: i64,
+    // Legacy timestamps can parse successfully without round-tripping to the same SQL text.
+    stored_added_at: String,
 }
 
 impl Db {
@@ -164,7 +172,7 @@ impl Db {
         conn.busy_timeout(Duration::from_secs(5))
             .context("failed to configure database busy timeout")?;
         let mut db = Self { conn };
-        db.init_schema()?;
+        db.init_schema(Some(&path.with_file_name("history")))?;
         Ok(db)
     }
 
@@ -173,11 +181,11 @@ impl Db {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         let mut db = Self { conn };
-        db.init_schema()?;
+        db.init_schema(None)?;
         Ok(db)
     }
 
-    fn init_schema(&mut self) -> Result<()> {
+    fn init_schema(&mut self, legacy_history: Option<&Path>) -> Result<()> {
         self.conn.create_scalar_function(
             "ytq_lower",
             1,
@@ -216,6 +224,11 @@ impl Db {
                         tx.execute_batch(sql).with_context(|| {
                             format!("failed to apply database schema step {version}")
                         })?;
+                        if version == 3
+                            && let Some(dir) = legacy_history
+                        {
+                            import_history(&tx, dir)?;
+                        }
                     }
                 }
                 tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
@@ -287,40 +300,34 @@ impl Db {
     /// already existed).
     #[cfg(test)]
     pub fn add_video(&self, video: &Video) -> Result<bool> {
-        Ok(self.add_video_with_source(video, None)?.queued)
+        self.add_video_with_source(video, None)
     }
 
-    /// Inserts `video` into the queue and, when `source` is given, records it
-    /// only if the queue insert succeeded and the video has no source yet.
-    pub fn add_video_with_source(&self, video: &Video, source: Option<&str>) -> Result<AddOutcome> {
-        let tx = self.conn.unchecked_transaction()?;
+    pub fn add_video_with_source(&self, video: &Video, source: Option<&str>) -> Result<bool> {
+        let tx = self.queue_transaction()?;
         let queued = tx.execute(
-            "INSERT OR IGNORE INTO queue (id, url, added_at, position) \
-             VALUES (?1, ?2, ?3, COALESCE((SELECT MAX(position) FROM queue), 0) + 1)",
+            "INSERT INTO queue (id, url, added_at, position)
+             VALUES (?1, ?2, ?3, COALESCE((SELECT MAX(position) FROM queue), 0) + 1)
+             ON CONFLICT(id) DO NOTHING",
             params![video.id, video.url, video.added_at],
         )? > 0;
-        let source_recorded = if queued && let Some(source) = source {
-            tx.execute(
-                "INSERT OR IGNORE INTO video_source (id, source, recorded_at) \
-                 VALUES (?1, ?2, ?3)",
-                params![video.id, source, video.added_at],
-            )? > 0
-        } else {
-            false
-        };
-        tx.commit()?;
-        Ok(AddOutcome {
-            queued,
-            source_recorded,
-        })
+        if queued {
+            if let Some(source) = source {
+                tx.execute(
+                    "INSERT INTO video_source (id, source, recorded_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(id) DO NOTHING",
+                    params![video.id, source, video.added_at],
+                )?;
+            }
+            insert_event(&tx, video.added_at, Action::Queued, &video.id, None)?;
+        }
+        tx.commit().context("failed to commit queue addition")?;
+        Ok(queued)
     }
 
-    /// Deletes a video's recorded source. Only used to roll back a newly
-    /// inserted source when writing the history event fails.
-    pub fn remove_video_source(&self, id: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM video_source WHERE id = ?1", params![id])?;
-        Ok(())
+    fn queue_transaction(&self) -> Result<Transaction<'_>> {
+        Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .context("failed to begin queue transaction")
     }
 
     /// Records each video's source in one transaction, replacing a recorded
@@ -401,84 +408,42 @@ impl Db {
         Ok(video)
     }
 
-    /// Removes and returns the front of the queue (lowest position).
-    #[cfg(test)]
-    pub fn pop_front(&self) -> Result<Option<Video>> {
-        Ok(self.take_front()?.map(|removed| removed.video))
+    /// Removing a queue entry does not remove its earliest recorded source.
+    pub fn remove_video(&self, id: &str) -> Result<bool> {
+        let tx = self.queue_transaction()?;
+        let removed = tx.execute("DELETE FROM queue WHERE id = ?1", [id])? == 1;
+        if removed {
+            insert_event(&tx, Timestamp::now(), Action::Skipped, id, None)?;
+        }
+        tx.commit().context("failed to commit queue removal")?;
+        Ok(removed)
     }
 
-    /// Removes and returns the back of the queue (highest position).
-    #[cfg(test)]
-    pub fn pop_back(&self) -> Result<Option<Video>> {
-        Ok(self.take_back()?.map(|removed| removed.video))
-    }
-
-    #[cfg(test)]
-    pub fn take_front(&self) -> Result<Option<RemovedVideo>> {
-        self.take_matching(&Selection::default(), SelectionOrder::Queue, None)
-    }
-
-    #[cfg(test)]
-    pub fn take_back(&self) -> Result<Option<RemovedVideo>> {
-        self.take_matching(&Selection::default(), SelectionOrder::Stack, None)
-    }
-
-    /// Removes and returns a random video from the queue.
-    #[cfg(test)]
-    pub fn pop_random(&self) -> Result<Option<Video>> {
-        Ok(self.take_random()?.map(|removed| removed.video))
-    }
-
-    #[cfg(test)]
-    pub fn take_random(&self) -> Result<Option<RemovedVideo>> {
-        self.take_matching(&Selection::default(), SelectionOrder::Random, None)
-    }
-
-    /// Removes the video with the given id and returns it. Returns Ok(None) when
-    /// the id is not present.
-    pub fn remove_video(&self, id: &str) -> Result<Option<Video>> {
-        Ok(self.take_video(id)?.map(|removed| removed.video))
-    }
-
-    pub fn take_video(&self, id: &str) -> Result<Option<RemovedVideo>> {
-        let mut stmt = self.conn.prepare_cached(
-            "DELETE FROM queue WHERE id = ?1 RETURNING id, url, added_at, position",
+    pub fn clear_opening(&self, opened: &OpeningVideo) -> Result<()> {
+        self.conn.execute(
+            "UPDATE queue SET opening_at = NULL WHERE id = ?1 AND added_at = ?2 AND opening_at = ?3",
+            params![opened.video.id, opened.stored_added_at, opened.opening_at],
         )?;
-        let video = stmt
-            .query_row(params![id], |row| {
-                Ok(RemovedVideo {
-                    video: Video {
-                        id: row.get(0)?,
-                        url: row.get(1)?,
-                        added_at: row.get(2)?,
-                    },
-                    position: row.get(3)?,
-                })
-            })
-            .optional()?;
-        Ok(video)
+        Ok(())
     }
 
-    /// Restores a removed queue row at its original position. Existing rows at
-    /// that position or later are shifted forward while preserving their order.
-    pub fn restore_video(&self, removed: &RemovedVideo) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute("UPDATE queue SET position = -position", [])?;
-        tx.execute(
-            "UPDATE queue SET position = CASE \
-             WHEN -position >= ?1 THEN -position + 1 ELSE -position END",
-            params![removed.position],
+    pub fn record_open(&self, opened: &OpeningVideo, timestamp: Timestamp) -> Result<()> {
+        let tx = self.queue_transaction()?;
+        let video = &opened.video;
+        // The original row may have been removed and re-added while the launcher ran.
+        let removed = tx.execute(
+            "DELETE FROM queue WHERE id = ?1 AND added_at = ?2",
+            params![video.id, opened.stored_added_at],
         )?;
-        tx.execute(
-            "INSERT INTO queue (id, url, added_at, position) VALUES (?1, ?2, ?3, ?4)",
-            params![
-                removed.video.id,
-                removed.video.url,
-                removed.video.added_at,
-                removed.position
-            ],
-        )?;
-        tx.commit()?;
+        if removed != 1 {
+            bail!(
+                "opened video '{}' no longer matches the queue entry",
+                video.id
+            );
+        }
+        let seconds = timestamp.duration_since(video.added_at).as_secs().max(0);
+        insert_event(&tx, timestamp, Action::Watched, &video.id, Some(seconds))?;
+        tx.commit().context("failed to commit opened video")?;
         Ok(())
     }
 
@@ -514,40 +479,91 @@ impl Db {
             .map_err(Into::into)
     }
 
-    /// Choose and remove a matching video in one statement, so concurrent commands
-    /// cannot open the same queue row. Nonmatching rows keep their positions.
-    pub fn take_matching(
+    /// A single write prevents two automatic selections from claiming the same row.
+    pub fn claim_matching(
         &self,
         selection: &Selection,
         order: SelectionOrder,
         target: Option<&str>,
-    ) -> Result<Option<RemovedVideo>> {
+    ) -> Result<Option<OpeningVideo>> {
         let sql = format!(
-            "DELETE FROM queue WHERE id = (
+            "UPDATE queue SET opening_at = unixepoch() WHERE id = (
                 SELECT q.id FROM queue q
                 LEFT JOIN metadata m ON m.id = q.id
                 LEFT JOIN video_source vs ON vs.id = q.id
-                WHERE {SELECTION_WHERE} ORDER BY {} LIMIT 1
-             ) RETURNING id, url, added_at, position",
+                WHERE (:target IS NOT NULL OR q.opening_at IS NULL OR NOT ({RECENT_OPENING}))
+                    AND {SELECTION_WHERE} ORDER BY {} LIMIT 1
+             ) RETURNING id, url, added_at, opening_at",
             order.sql()
         );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(selection_params(selection, &target).as_slice())?;
+        let opened = rows
+            .next()?
+            .map(|row| -> rusqlite::Result<_> {
+                Ok(OpeningVideo {
+                    video: Video {
+                        id: row.get(0)?,
+                        url: row.get(1)?,
+                        added_at: row.get(2)?,
+                    },
+                    opening_at: row.get(3)?,
+                    stored_added_at: row.get(2)?,
+                })
+            })
+            .transpose()?;
+        // Step through SQLITE_DONE to surface a commit failure before opening the URL.
+        rows.next()?;
+        Ok(opened)
+    }
+
+    pub fn matching_opening_id(&self, selection: &Selection) -> Result<Option<String>> {
+        let sql = format!(
+            "SELECT q.id FROM queue q
+             LEFT JOIN metadata m ON m.id = q.id
+             LEFT JOIN video_source vs ON vs.id = q.id
+             WHERE {RECENT_OPENING} AND {SELECTION_WHERE}
+             ORDER BY q.position LIMIT 1"
+        );
         self.conn
-            .query_row(
-                &sql,
-                selection_params(selection, &target).as_slice(),
-                |row| {
-                    Ok(RemovedVideo {
-                        video: Video {
-                            id: row.get(0)?,
-                            url: row.get(1)?,
-                            added_at: row.get(2)?,
-                        },
-                        position: row.get(3)?,
-                    })
-                },
-            )
+            .query_row(&sql, selection_params(selection, &None).as_slice(), |row| {
+                row.get(0)
+            })
             .optional()
-            .map_err(Into::into)
+            .context("failed to look up videos being opened")
+    }
+
+    pub fn load_history(&self) -> Result<Vec<Event>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT timestamp, action, video_id, time_in_queue_sec FROM history ORDER BY seq",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next()? {
+            let action: String = row.get(1)?;
+            events.push(Event {
+                timestamp: row.get(0).context("invalid stored history timestamp")?,
+                action: match action.as_str() {
+                    "Queued" => Action::Queued,
+                    "Watched" => Action::Watched,
+                    "Skipped" => Action::Skipped,
+                    _ => bail!("invalid stored history action '{action}'"),
+                },
+                video_id: row.get(2)?,
+                time_in_queue_sec: row.get(3)?,
+            });
+        }
+        // Fractional seconds are variable-width text; preserve insertion order on ties.
+        events.sort_by_key(|event| event.timestamp);
+        Ok(events)
+    }
+
+    pub fn history_len(&self) -> Result<usize> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM history", [], |row| row.get(0))
+            .context("failed to count history events")?;
+        usize::try_from(n).context("history count is outside the supported range")
     }
 
     /// Returns just the IDs of all videos in the queue (FIFO order).
@@ -692,6 +708,46 @@ fn row_to_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<VideoMeta> {
     })
 }
 
+fn insert_event(
+    conn: &Connection,
+    timestamp: Timestamp,
+    action: Action,
+    video_id: &str,
+    time_in_queue_sec: Option<i64>,
+) -> Result<()> {
+    let action = match action {
+        Action::Queued => "Queued",
+        Action::Watched => "Watched",
+        Action::Skipped => "Skipped",
+    };
+    let inserted = conn.prepare_cached(
+        "INSERT INTO history (timestamp, action, video_id, time_in_queue_sec) VALUES (?1, ?2, ?3, ?4)",
+    )?.execute(params![timestamp, action, video_id, time_in_queue_sec])
+        .context("failed to insert history event")?;
+    if inserted != 1 {
+        bail!("history event was not inserted");
+    }
+    Ok(())
+}
+
+fn import_history(tx: &Transaction<'_>, dir: &Path) -> Result<()> {
+    let events = store::read_legacy_history(dir)?;
+    for event in &events {
+        insert_event(
+            tx,
+            event.timestamp,
+            event.action,
+            &event.video_id,
+            event.time_in_queue_sec,
+        )?;
+    }
+    let stored: i64 = tx.query_row("SELECT COUNT(*) FROM history", [], |row| row.get(0))?;
+    if usize::try_from(stored)? != events.len() {
+        bail!("imported {stored} of {} history events", events.len());
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------
@@ -702,6 +758,19 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    fn claim_and_record(
+        db: &Db,
+        selection: &Selection,
+        order: SelectionOrder,
+        target: Option<&str>,
+    ) -> Result<Option<OpeningVideo>> {
+        let opened = db.claim_matching(selection, order, target)?;
+        if let Some(opened) = &opened {
+            db.record_open(opened, Timestamp::now())?;
+        }
+        Ok(opened)
+    }
 
     static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -774,7 +843,7 @@ mod tests {
                 ..Selection::default()
             };
             assert!(
-                db.take_matching(&selection, SelectionOrder::Queue, Some("long0000001"))
+                claim_and_record(&db, &selection, SelectionOrder::Queue, Some("long0000001"))
                     .unwrap()
                     .is_none()
             );
@@ -783,18 +852,19 @@ mod tests {
                 SelectionOrder::Stack => Some("match000002"),
                 SelectionOrder::Random => None,
             };
-            let removed = db.take_matching(&selection, order, None).unwrap().unwrap();
+            let removed = claim_and_record(&db, &selection, order, None)
+                .unwrap()
+                .unwrap();
             if let Some(expected) = expected {
                 assert_eq!(removed.video.id, expected);
             }
             assert!(["match000001", "match000002"].contains(&removed.video.id.as_str()));
-            let remaining = db
-                .take_matching(&selection, SelectionOrder::Random, None)
+            let remaining = claim_and_record(&db, &selection, SelectionOrder::Random, None)
                 .unwrap()
                 .unwrap();
             assert_ne!(remaining.video.id, removed.video.id);
             assert!(
-                db.take_matching(&selection, SelectionOrder::Queue, None)
+                claim_and_record(&db, &selection, SelectionOrder::Queue, None)
                     .unwrap()
                     .is_none()
             );
@@ -845,8 +915,7 @@ mod tests {
             .collect();
         assert_eq!(ids, ["exact000001"]);
 
-        let removed = db
-            .take_matching(&selection, SelectionOrder::Random, None)
+        let removed = claim_and_record(&db, &selection, SelectionOrder::Random, None)
             .unwrap()
             .unwrap();
         assert_eq!(removed.video.id, "exact000001");
@@ -1080,9 +1149,32 @@ mod tests {
         for id in ["aaaaaaaaaa1", "bbbbbbbbbb2", "cccccccccc3"] {
             db.add_video(&sample_video(id)).unwrap();
         }
-        let v = db.pop_front().unwrap().unwrap();
-        assert_eq!(v.id, "aaaaaaaaaa1");
+        let opened = claim_and_record(&db, &Selection::default(), SelectionOrder::Queue, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened.video.id, "aaaaaaaaaa1");
         assert_eq!(db.queue_len().unwrap(), 2);
+    }
+
+    #[test]
+    fn open_removes_a_queue_row_with_a_legacy_timestamp() {
+        let db = Db::open_in_memory().unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO queue (id, url, added_at, position) VALUES (?1, ?2, ?3, 1)",
+                params![
+                    "dQw4w9WgXcQ",
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    "2025-12-20 02:50:01.358692+00:00"
+                ],
+            )
+            .unwrap();
+        let opened = claim_and_record(&db, &Selection::default(), SelectionOrder::Queue, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened.video.id, "dQw4w9WgXcQ");
+        assert!(db.queue_ids().unwrap().is_empty());
+        assert_eq!(db.load_history().unwrap()[0].action, Action::Watched);
     }
 
     #[test]
@@ -1091,8 +1183,10 @@ mod tests {
         for id in ["aaaaaaaaaa1", "bbbbbbbbbb2", "cccccccccc3"] {
             db.add_video(&sample_video(id)).unwrap();
         }
-        let v = db.pop_back().unwrap().unwrap();
-        assert_eq!(v.id, "cccccccccc3");
+        let opened = claim_and_record(&db, &Selection::default(), SelectionOrder::Stack, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened.video.id, "cccccccccc3");
     }
 
     #[test]
@@ -1101,15 +1195,21 @@ mod tests {
         for id in ["aaaaaaaaaa1", "bbbbbbbbbb2", "cccccccccc3"] {
             db.add_video(&sample_video(id)).unwrap();
         }
-        let v = db.pop_random().unwrap().unwrap();
-        assert!(["aaaaaaaaaa1", "bbbbbbbbbb2", "cccccccccc3"].contains(&v.id.as_str()));
+        let opened = claim_and_record(&db, &Selection::default(), SelectionOrder::Random, None)
+            .unwrap()
+            .unwrap();
+        assert!(["aaaaaaaaaa1", "bbbbbbbbbb2", "cccccccccc3"].contains(&opened.video.id.as_str()));
         assert_eq!(db.queue_len().unwrap(), 2);
     }
 
     #[test]
     fn pop_front_on_empty_returns_none() {
         let db = Db::open_in_memory().unwrap();
-        assert!(db.pop_front().unwrap().is_none());
+        assert!(
+            claim_and_record(&db, &Selection::default(), SelectionOrder::Queue, None)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1118,27 +1218,10 @@ mod tests {
         db.add_video(&sample_video("aaaaaaaaaa1")).unwrap();
         db.add_video(&sample_video("bbbbbbbbbb2")).unwrap();
         let removed = db.remove_video("aaaaaaaaaa1").unwrap();
-        assert!(removed.is_some());
+        assert!(removed);
         assert_eq!(db.queue_len().unwrap(), 1);
         let missing = db.remove_video("zzzzzzzzzz9").unwrap();
-        assert!(missing.is_none());
-    }
-
-    #[test]
-    fn restore_video_preserves_original_order() {
-        let db = Db::open_in_memory().unwrap();
-        for id in ["aaaaaaaaaa1", "bbbbbbbbbb2", "cccccccccc3"] {
-            db.add_video(&sample_video(id)).unwrap();
-        }
-
-        let removed = db.take_video("bbbbbbbbbb2").unwrap().unwrap();
-        db.add_video(&sample_video("dddddddddd4")).unwrap();
-        db.restore_video(&removed).unwrap();
-
-        assert_eq!(
-            db.queue_ids().unwrap(),
-            vec!["aaaaaaaaaa1", "bbbbbbbbbb2", "cccccccccc3", "dddddddddd4"]
-        );
+        assert!(!missing);
     }
 
     #[test]
@@ -1277,7 +1360,7 @@ mod tests {
     }
 
     #[test]
-    fn open_upgrades_v1_database_to_v2_with_video_source_table() {
+    fn open_upgrades_v1_database_with_video_source_table() {
         let dir = temp_db_dir();
         let path = dir.join("ytq.db");
 
@@ -1298,7 +1381,7 @@ mod tests {
         }
 
         let db = Db::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 2);
+        assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert_eq!(db.queue_ids().unwrap(), vec!["dQw4w9WgXcQ"]);
         assert_eq!(db.recorded_sources().unwrap(), Vec::<String>::new());
 
@@ -1324,24 +1407,21 @@ mod tests {
         let plain = db
             .add_video_with_source(&sample_video("plain000001"), None)
             .unwrap();
-        assert!(plain.queued);
-        assert!(!plain.source_recorded);
+        assert!(plain);
         assert_eq!(db.video_source("plain000001").unwrap(), None);
 
         // Already in queue: adding again with a source changes nothing.
         let dup_plain = db
             .add_video_with_source(&sample_video("plain000001"), Some("tabs"))
             .unwrap();
-        assert!(!dup_plain.queued);
-        assert!(!dup_plain.source_recorded);
+        assert!(!dup_plain);
         assert_eq!(db.video_source("plain000001").unwrap(), None);
 
         // New video with a source records it.
         let first = db
             .add_video_with_source(&sample_video("sourced0001"), Some("tabs"))
             .unwrap();
-        assert!(first.queued);
-        assert!(first.source_recorded);
+        assert!(first);
         assert_eq!(
             db.video_source("sourced0001").unwrap().as_deref(),
             Some("tabs")
@@ -1351,15 +1431,14 @@ mod tests {
         let dup_sourced = db
             .add_video_with_source(&sample_video("sourced0001"), Some("channel"))
             .unwrap();
-        assert!(!dup_sourced.queued);
-        assert!(!dup_sourced.source_recorded);
+        assert!(!dup_sourced);
         assert_eq!(
             db.video_source("sourced0001").unwrap().as_deref(),
             Some("tabs")
         );
 
         // Removing the queue row keeps video_source, and re-adding keeps the earliest.
-        assert!(db.remove_video("sourced0001").unwrap().is_some());
+        assert!(db.remove_video("sourced0001").unwrap());
         assert_eq!(
             db.video_source("sourced0001").unwrap().as_deref(),
             Some("tabs")
@@ -1368,8 +1447,7 @@ mod tests {
         let readded = db
             .add_video_with_source(&sample_video("sourced0001"), Some("channel"))
             .unwrap();
-        assert!(readded.queued);
-        assert!(!readded.source_recorded);
+        assert!(readded);
         assert_eq!(
             db.video_source("sourced0001").unwrap().as_deref(),
             Some("tabs")
@@ -1431,8 +1509,7 @@ mod tests {
         assert_eq!(ids, vec!["chan0000001", "plain000001", "chan0000002"]);
 
         // Queue order takes the first matching middle row, not front `tabs0000001`.
-        let popped_queue = db
-            .take_matching(&channel_only, SelectionOrder::Queue, None)
+        let popped_queue = claim_and_record(&db, &channel_only, SelectionOrder::Queue, None)
             .unwrap()
             .unwrap();
         assert_eq!(popped_queue.video.id, "chan0000001");
@@ -1442,8 +1519,7 @@ mod tests {
         );
 
         // Stack order takes the last matching middle row, not back `tabs0000002`.
-        let popped_stack = db
-            .take_matching(&channel_only, SelectionOrder::Stack, None)
+        let popped_stack = claim_and_record(&db, &channel_only, SelectionOrder::Stack, None)
             .unwrap()
             .unwrap();
         assert_eq!(popped_stack.video.id, "chan0000002");
@@ -1453,14 +1529,13 @@ mod tests {
         );
 
         // Random order with `unknown` takes the single unlabeled middle row.
-        let popped_unknown = db
-            .take_matching(&unknown_only, SelectionOrder::Random, None)
+        let popped_unknown = claim_and_record(&db, &unknown_only, SelectionOrder::Random, None)
             .unwrap()
             .unwrap();
         assert_eq!(popped_unknown.video.id, "plain000001");
         assert_eq!(db.video_source("plain000001").unwrap(), None);
 
-        // Multi-source take_matching matches across both named and unknown rows
+        // Multi-source selection matches across both named and unknown rows
         // while leaving non-matching front/back rows intact.
         db.add_video_with_source(&sample_video("chan0000003"), Some("channel"))
             .unwrap();
@@ -1469,9 +1544,8 @@ mod tests {
         db.add_video_with_source(&sample_video("tabs0000003"), Some("tabs"))
             .unwrap();
         let mut taken = Vec::new();
-        while let Some(removed) = db
-            .take_matching(&chan_and_unknown, SelectionOrder::Random, None)
-            .unwrap()
+        while let Some(removed) =
+            claim_and_record(&db, &chan_and_unknown, SelectionOrder::Random, None).unwrap()
         {
             taken.push(removed.video.id);
         }

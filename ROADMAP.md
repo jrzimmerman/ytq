@@ -10,7 +10,7 @@ ytq is a fully functional offline-first CLI for managing a YouTube watch queue. 
 - [x] Watch next video (opens browser) with optional target selection
 - [x] Random video selection (`ytq random` / `ytq lucky`)
 - [x] List, peek, and remove videos
-- [x] Event history logging (partitioned by month as JSONL)
+- [x] Event history logging in SQLite, committed with queue changes
 - [x] Enhanced statistics with time filtering and "wrapped" deep dive
 - [x] Basic statistics (added, watched, skipped counts)
 - [x] Explicit error messages for unsupported URLs (channels, playlists, search)
@@ -26,13 +26,13 @@ Fetch video metadata (title, channel, duration, tags) via the YouTube Data API v
 
 ### Architecture: Sidecar Enrichment Pattern
 
-Metadata is stored separately from queue and history data to keep core operations instant:
+Metadata is cached in a separate table from the queue and history:
 
 | File | Purpose | Format |
 |------|---------|--------|
-| `ytq.db` | Video queue and metadata cache | SQLite |
+| `ytq.db` | Video queue, metadata cache, sources, and history | SQLite |
 | `categories.json` | YouTube video category lookup table | JSON object (ID -> name) |
-| `history/*.jsonl` | Event history logs | Append-only JSONL |
+| `history/*.jsonl` | Retained pre-migration logs | Legacy JSONL |
 
 - `add`, `remove`, `next` remain instant (no network I/O)
 - `fetch` is the only command that makes network requests
@@ -190,17 +190,17 @@ Queue and metadata storage migrated from JSON files to a single SQLite database 
 
 | File | Purpose |
 |------|---------|
-| `ytq.db` | SQLite database holding queue + metadata tables |
+| `ytq.db` | SQLite database holding queue, metadata, sources, and history |
 | `categories.json` | Tiny, rarely written category cache |
 | `config.json` | User configuration |
-| `history/*.jsonl` | Append-only event logs |
+| `history/*.jsonl` | Retained pre-migration logs; new events go only to SQLite |
 
 ### Design Principles
 
-1. **Hot-path writes are O(1)** — `add`, `next`, `remove`, `random` issue a single indexed SQL statement instead of rewriting the full queue file.
+1. **Hot-path writes touch only the affected rows** — queue changes and events commit in one transaction instead of rewriting the full queue file.
 2. **No async runtime** — Uses `rusqlite` (synchronous), matching ytq's existing synchronous design. No tokio dependency.
 3. **Bundled SQLite** — `rusqlite` is built with `features = ["bundled", "jiff"]` so users have zero runtime dependencies and `jiff::Timestamp` round-trips natively.
-4. **Event log stays as JSONL** — Append-only history doesn't benefit from a database; partitioned monthly files remain.
+4. **History commits with the queue** — Schema step 3 imports legacy JSONL without modifying it. New events live in SQLite only.
 
 ### Implementation Phases
 
@@ -280,7 +280,6 @@ Ideas that may be explored later:
 - Rewrite `stats` aggregations as SQL `GROUP BY` queries (currently materialize a HashMap from SQLite then aggregate in Rust)
 - `ytq export` command to dump the SQLite database back to JSON for portability
 - `ytq vacuum` wrapper around SQLite `VACUUM` for users who heavily churn the queue
-- Migrate event history from JSONL to SQLite if append-only log scans ever become a bottleneck (currently bounded by `stats` invocations only)
 
 ---
 

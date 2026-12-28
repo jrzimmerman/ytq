@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::io::{self, BufRead};
 
-use crate::db::{Db, RemovedVideo, SelectionOrder, SourceLabel};
+use crate::db::{Db, OpeningVideo, SelectionOrder, SourceLabel};
 use crate::models::{Action, Event, Mode, Video, VideoMeta};
 use crate::selection::{CountArgs, Selection, SelectionArgs};
 use crate::stats::DateRange;
@@ -79,6 +79,7 @@ struct InfoPathsJson {
 struct InfoCountsJson {
     queue: usize,
     metadata: usize,
+    history: usize,
 }
 
 #[derive(Serialize)]
@@ -149,36 +150,14 @@ fn print_add_invalid(input: &str, error: String, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn save_video(
-    db: &Db,
-    paths: &paths::AppPaths,
-    id: &str,
-    source: Option<&str>,
-) -> Result<(Video, AddStatus)> {
+fn save_video(db: &Db, id: &str, source: Option<&str>) -> Result<(Video, AddStatus)> {
     let video = Video {
         id: id.to_string(),
         url: youtube::build_canonical_url(id),
         added_at: Timestamp::now(),
     };
 
-    let outcome = db.add_video_with_source(&video, source)?;
-
-    if outcome.queued {
-        let event = Event {
-            timestamp: Timestamp::now(),
-            action: Action::Queued,
-            video_id: id.to_string(),
-            time_in_queue_sec: None,
-        };
-        if let Err(error) = store::log_event(&paths.history_dir, &event) {
-            db.remove_video(id)
-                .context("failed to roll back queue insert after history write failed")?;
-            if outcome.source_recorded {
-                db.remove_video_source(id)
-                    .context("failed to roll back video source after history write failed")?;
-            }
-            return Err(error);
-        }
+    if db.add_video_with_source(&video, source)? {
         Ok((video, AddStatus::Added))
     } else {
         let existing = db.get_video(id)?.unwrap_or(video);
@@ -201,7 +180,7 @@ pub fn add(input: &str, json: bool, source: Option<&str>) -> Result<()> {
     let cfg = store::load_config(&paths.config_file)?;
     let db = Db::open(&paths.db_file)?;
 
-    let (video, status) = save_video(&db, &paths, &id, source)?;
+    let (video, status) = save_video(&db, &id, source)?;
     print_add_result(input, &video, status, json, !cfg.offline)
 }
 
@@ -256,8 +235,8 @@ fn add_from_stdin(json: bool, source: Option<&str>) -> Result<()> {
             }
         };
 
-        // Write each result only after both the DB insert and history append succeed.
-        let (video, status) = save_video(&db, &paths, &id, source)?;
+        // Report only after the queue and history commit together.
+        let (video, status) = save_video(&db, &id, source)?;
         if status == AddStatus::Added {
             added_any = true;
         }
@@ -357,57 +336,40 @@ pub fn next(target: Option<&str>, selection: &SelectionArgs) -> Result<()> {
         || store::load_categories(&paths.categories_file),
         || db.recorded_sources(),
     )?;
-    let video = db.take_matching(&selection, selection_order(cfg.mode), target_id.as_deref())?;
+    let video = db.claim_matching(&selection, selection_order(cfg.mode), target_id.as_deref())?;
 
-    let Some(removed) = video else {
+    let Some(opened) = video else {
         if let Some(id) = target_id {
             if has_constraints {
                 bail!("video with ID '{id}' not found in queue or does not match filters");
             }
             bail!("video with ID '{id}' not found in queue");
         }
-        print_no_matches(&db)?;
-        return Ok(());
+        return print_no_opening_candidate(&db, &selection);
     };
 
-    open_and_record_watch(&db, &paths, removed)?;
+    open_and_record_watch(&db, opened)?;
 
     Ok(())
 }
 
-fn open_and_record_watch(db: &Db, paths: &paths::AppPaths, removed: RemovedVideo) -> Result<()> {
-    let video = &removed.video;
-    let duration = Timestamp::now().duration_since(video.added_at);
-    let sec_in_queue = duration.as_secs().max(0);
-
-    let event = Event {
-        timestamp: Timestamp::now(),
-        action: Action::Watched,
-        video_id: video.id.clone(),
-        time_in_queue_sec: Some(sec_in_queue),
-    };
-
-    // The row is already out of the queue. `outln!` would exit on a closed
-    // stdout and drop it without opening or logging, so put it back first.
-    if let Err(error) = output::try_write_line(format_args!("{} {}", "Opening:".blue(), video.url))
-    {
-        db.restore_video(&removed)
-            .context("failed to restore video after writing to stdout failed")?;
+fn open_and_record_watch(db: &Db, opened: OpeningVideo) -> Result<()> {
+    let url = &opened.video.url;
+    // Broken pipes exit successfully, so release the claim before handling the write error.
+    if let Err(error) = output::try_write_line(format_args!("{} {url}", "Opening:".blue())) {
+        db.clear_opening(&opened).with_context(|| {
+            format!("failed to clear opening mark after writing to stdout failed: {error}")
+        })?;
         output::exit_on_write_error(error);
     }
-    if let Err(error) = open::that(&video.url) {
-        db.restore_video(&removed)
-            .context("failed to restore video after browser launch failed")?;
-        return Err(error.into());
+    let timestamp = Timestamp::now();
+    if let Err(error) = open::that(url) {
+        db.clear_opening(&opened).with_context(|| {
+            format!("failed to clear opening mark after browser launch failed: {error}")
+        })?;
+        return Err(error).context("failed to launch browser");
     }
-
-    if let Err(error) = store::log_event(&paths.history_dir, &event) {
-        db.restore_video(&removed)
-            .context("failed to restore video after history write failed")?;
-        return Err(error);
-    }
-
-    Ok(())
+    db.record_open(&opened, timestamp)
 }
 
 pub fn remove(target: &str) -> Result<()> {
@@ -422,27 +384,11 @@ pub fn remove(target: &str) -> Result<()> {
     }
 
     let target_id = youtube::extract_video_id(target)?;
-    let video = db.take_video(&target_id)?;
-
-    let Some(removed) = video else {
+    if !db.remove_video(&target_id)? {
         bail!("video with ID '{target_id}' not found in queue");
-    };
-
-    let video = &removed.video;
-
-    let event = Event {
-        timestamp: Timestamp::now(),
-        action: Action::Skipped,
-        video_id: video.id.clone(),
-        time_in_queue_sec: None,
-    };
-    if let Err(error) = store::log_event(&paths.history_dir, &event) {
-        db.restore_video(&removed)
-            .context("failed to restore video after history write failed")?;
-        return Err(error);
     }
 
-    outln!("{} {}", "Removed:".red(), video.id);
+    outln!("{} {target_id}", "Removed:".red());
     Ok(())
 }
 
@@ -451,6 +397,16 @@ fn selection_order(mode: Mode) -> SelectionOrder {
         Mode::Queue => SelectionOrder::Queue,
         Mode::Stack => SelectionOrder::Stack,
     }
+}
+
+fn print_no_opening_candidate(db: &Db, selection: &Selection) -> Result<()> {
+    if let Some(id) = db.matching_opening_id(selection)? {
+        outln!(
+            "Video {id} is being opened. If it stays queued, it will become available within 60 seconds. Run `ytq next {id}` to open it now."
+        );
+        return Ok(());
+    }
+    print_no_matches(db)
 }
 
 fn print_no_matches(db: &Db) -> Result<()> {
@@ -765,7 +721,7 @@ pub fn stats(
 
     // Load the complete history. Stats need events before the requested range
     // to distinguish first-time additions/opens from later repeats.
-    let all_events = store::stream_history(&paths.history_dir)?;
+    let all_events = db.load_history()?;
     let event_refs: Vec<&Event> = all_events.iter().collect();
 
     // Load metadata + categories (categories.json still lives on disk)
@@ -898,11 +854,12 @@ pub fn info(json: bool) -> Result<()> {
                 config: paths.config_file.to_string_lossy().into_owned(),
                 database: paths.db_file.to_string_lossy().into_owned(),
                 categories: paths.categories_file.to_string_lossy().into_owned(),
-                history: paths.history_dir.to_string_lossy().into_owned(),
+                history: paths.db_file.to_string_lossy().into_owned(),
             },
             counts: InfoCountsJson {
                 queue: db.queue_len()?,
                 metadata: db.metadata_len()?,
+                history: db.history_len()?,
             },
             config: InfoConfigJson {
                 mode: cfg.mode,
@@ -918,9 +875,10 @@ pub fn info(json: bool) -> Result<()> {
     outln!("Config:     {}", paths.config_file.display());
     outln!("Database:   {}", paths.db_file.display());
     outln!("Categories: {}", paths.categories_file.display());
-    outln!("History:    {}", paths.history_dir.display());
+    outln!("History:    {}", paths.db_file.display());
     outln!("Queue Rows:    {}", db.queue_len()?);
     outln!("Metadata Rows: {}", db.metadata_len()?);
+    outln!("History Rows:  {}", db.history_len()?);
     outln!("Schema Version: {}", db.schema_version()?);
 
     Ok(())
@@ -935,7 +893,8 @@ const RETRY_ZERO_DURATION_AFTER: SignedDuration = SignedDuration::from_hours(24)
 
 pub fn history(json: bool) -> Result<()> {
     let paths = paths::AppPaths::init()?;
-    let events = store::stream_history_strict(&paths.history_dir)?;
+    let db = Db::open(&paths.db_file)?;
+    let events = db.load_history()?;
 
     if json {
         for event in &events {
@@ -1074,7 +1033,7 @@ pub fn fetch(
             .collect::<Result<Vec<_>>>()?;
         (ids, true)
     } else {
-        let ids = collect_ids_for_scope(&db, &paths, queue_flag, history_flag)?;
+        let ids = collect_ids_for_scope(&db, queue_flag, history_flag)?;
         (ids, false)
     };
 
@@ -1214,12 +1173,7 @@ pub fn fetch(
 
 /// Collects video IDs based on the scope flags.
 /// Default (no flags) behaves as --queue.
-fn collect_ids_for_scope(
-    db: &Db,
-    paths: &paths::AppPaths,
-    queue_flag: bool,
-    history_flag: bool,
-) -> Result<Vec<String>> {
+fn collect_ids_for_scope(db: &Db, queue_flag: bool, history_flag: bool) -> Result<Vec<String>> {
     let mut ids = Vec::new();
 
     // Default to queue-only when no flags are given
@@ -1230,10 +1184,7 @@ fn collect_ids_for_scope(
     }
 
     if history_flag {
-        let events = store::stream_history(&paths.history_dir)?;
-        for event in &events {
-            ids.push(event.video_id.clone());
-        }
+        ids.extend(db.load_history()?.into_iter().map(|event| event.video_id));
     }
 
     Ok(ids)
@@ -1247,14 +1198,13 @@ pub fn random(selection: &SelectionArgs) -> Result<()> {
         || store::load_categories(&paths.categories_file),
         || db.recorded_sources(),
     )?;
-    let video = db.take_matching(&selection, SelectionOrder::Random, None)?;
+    let video = db.claim_matching(&selection, SelectionOrder::Random, None)?;
 
-    let Some(removed) = video else {
-        print_no_matches(&db)?;
-        return Ok(());
+    let Some(opened) = video else {
+        return print_no_opening_candidate(&db, &selection);
     };
 
-    open_and_record_watch(&db, &paths, removed)?;
+    open_and_record_watch(&db, opened)?;
 
     Ok(())
 }
