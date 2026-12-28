@@ -257,6 +257,7 @@ local cached metadata and never triggers a network request.
 - [x] Record per-video addition source (`ytq add --source NAME`) and filter `list`,
       `peek`, `search`, `next`/`play`/`watch`/`open`, and `random` with
       `--source NAME[,NAME...]` (including `unknown` for unlabeled videos)
+- [x] Import sources for existing videos from JSON Lines (`ytq source import`)
 - [ ] Record optional batch ID and selection method
 
 Example workflows:

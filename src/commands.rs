@@ -1,16 +1,16 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::io::{self, BufRead};
 
-use crate::db::{Db, RemovedVideo, SelectionOrder};
+use crate::db::{Db, RemovedVideo, SelectionOrder, SourceLabel};
 use crate::models::{Action, Event, Mode, Video, VideoMeta};
 use crate::selection::{CountArgs, Selection, SelectionArgs};
 use crate::stats::DateRange;
-use crate::{outln, output, paths, stats, store, youtube, youtube_api};
+use crate::{outln, output, paths, selection, stats, store, youtube, youtube_api};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use colored::Colorize;
 use jiff::{SignedDuration, Timestamp, ZonedDateTime, civil::Date, tz::TimeZone};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use unicode_width::UnicodeWidthStr;
 
 const SEARCH_DEFAULT_CAP: usize = 20;
@@ -273,6 +273,73 @@ fn add_from_stdin(json: bool, source: Option<&str>) -> Result<()> {
         bail!("{invalid_count} invalid input(s)");
     }
 
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct SourceImportLine {
+    id: String,
+    source: String,
+    at: String,
+}
+
+fn parse_source_import_line(line: &[u8]) -> Result<(String, SourceLabel)> {
+    let parsed: SourceImportLine = serde_json::from_slice(line).map_err(|error| {
+        // serde_json appends its own "at line 1 column N", which would
+        // contradict the input line number this error is reported under.
+        let message = error.to_string();
+        let position = format!(" at line {} column {}", error.line(), error.column());
+        anyhow!("{}", message.strip_suffix(&position).unwrap_or(&message))
+    })?;
+    if !youtube::is_valid_id_format(&parsed.id) {
+        bail!("invalid video ID '{}'", parsed.id);
+    }
+    let source = selection::parse_add_source(&parsed.source).map_err(|error| anyhow!(error))?;
+    let recorded_at = parsed
+        .at
+        .parse()
+        .with_context(|| format!("invalid timestamp '{}'", parsed.at))?;
+    Ok((
+        parsed.id,
+        SourceLabel {
+            source,
+            recorded_at,
+        },
+    ))
+}
+
+pub fn source_import() -> Result<()> {
+    // All of stdin is validated before the database opens, so a bad line
+    // leaves nothing written and a slow producer never holds the write lock.
+    let mut labels: HashMap<String, SourceLabel> = HashMap::new();
+    for (index, line) in io::stdin().lock().split(b'\n').enumerate() {
+        let line = line.context("failed to read stdin")?;
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        let (id, label) = parse_source_import_line(&line)
+            .with_context(|| format!("invalid input on line {}; nothing imported", index + 1))?;
+        match labels.entry(id) {
+            Entry::Vacant(entry) => {
+                entry.insert(label);
+            }
+            Entry::Occupied(mut entry) => {
+                if label.recorded_at < entry.get().recorded_at {
+                    entry.insert(label);
+                }
+            }
+        }
+    }
+
+    let paths = paths::AppPaths::init()?;
+    let db = Db::open(&paths.db_file)?;
+    let outcome = db.import_sources(&labels)?;
+    outln!("{} {} video(s)", "Labeled:".green(), outcome.labeled);
+    outln!(
+        "{} {} video(s) with a source from the same time or earlier",
+        "Unchanged:".yellow(),
+        outcome.kept
+    );
     Ok(())
 }
 

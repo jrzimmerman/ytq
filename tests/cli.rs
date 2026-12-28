@@ -2798,3 +2798,166 @@ fn add_from_stdin_applies_source_keeps_earliest_and_composes_with_json() {
         Some("takeout")
     );
 }
+
+/// Runs `ytq source import` with `input` on stdin.
+fn import_sources(env: &TestEnv, input: &[u8]) -> Output {
+    use std::io::Write;
+
+    let mut child = env
+        .command()
+        .args(["source", "import"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// Every recorded source as `(id, source)`, ordered by id.
+fn all_video_sources(env: &TestEnv) -> Vec<(String, String)> {
+    let db = rusqlite::Connection::open(env.data_dir().join("ytq.db")).unwrap();
+    let mut stmt = db
+        .prepare("SELECT id, source FROM video_source ORDER BY id")
+        .unwrap();
+    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn source_import_keeps_the_earliest_time_per_video() {
+    let env = TestEnv::new("source-import-earliest");
+    // Recorded now, so later than every imported 2026-11-01 time.
+    env.ok(&["add", "--source", "channel", "fNk_zzaMoSs"]);
+
+    let first = import_sources(
+        &env,
+        br#"{"id":"fNk_zzaMoSs","source":"HackerTube","at":"2026-11-01T20:35:05Z"}
+{"id":"dQw4w9WgXcQ","source":"takeout","at":"2026-11-01T20:35:05Z"}
+{"id":"dQw4w9WgXcQ","source":"tabs","at":"2026-11-01T14:30:24-05:00"}
+{"id":"dQw4w9WgXcQ","source":"channel","at":"2026-11-01T20:35:06Z"}
+{"id":"jNQXAC9IVRw","source":"tabs","at":"2026-11-01T20:35:05.5Z"}
+"#,
+    );
+    assert!(first.status.success(), "{first:?}");
+    // An earlier import replaces the source `add` recorded, and 14:30-05:00 is
+    // 19:30Z, the earliest of the three times for dQw4w9WgXcQ.
+    assert_eq!(
+        all_video_sources(&env),
+        [
+            ("dQw4w9WgXcQ".into(), "tabs".into()),
+            ("fNk_zzaMoSs".into(), "hackertube".into()),
+            ("jNQXAC9IVRw".into(), "tabs".into()),
+        ]
+    );
+
+    // A later time never replaces a source, an equal one keeps the recorded
+    // source, and :05Z is earlier than the recorded :05.5Z.
+    let second = import_sources(
+        &env,
+        br#"{"id":"dQw4w9WgXcQ","source":"notifications","at":"2026-11-02T00:00:00Z"}
+{"id":"fNk_zzaMoSs","source":"notifications","at":"2026-11-01T20:35:05Z"}
+{"id":"jNQXAC9IVRw","source":"notifications","at":"2026-11-01T20:35:05Z"}
+"#,
+    );
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(
+        all_video_sources(&env),
+        [
+            ("dQw4w9WgXcQ".into(), "tabs".into()),
+            ("fNk_zzaMoSs".into(), "hackertube".into()),
+            ("jNQXAC9IVRw".into(), "notifications".into()),
+        ]
+    );
+
+    // Labels alone never queue a video.
+    let list = env.ok(&["list", "--json"]);
+    assert_eq!(list.lines().count(), 1, "{list}");
+}
+
+#[test]
+fn source_import_with_a_bad_line_names_it_and_writes_nothing() {
+    let env = TestEnv::new("source-import-bad-line");
+    env.ok(&["add", "--source", "channel", "fNk_zzaMoSs"]);
+
+    let bad_lines: [(&[u8], &str); 8] = [
+        (br#"{"id":"jNQXAC9IVRw","source":"tabs","at":"#, "EOF"),
+        (
+            br#"{"id":"jNQXAC9IVRw","source":"tabs"}"#,
+            "missing field `at`",
+        ),
+        (
+            br#"{"id":null,"source":"tabs","at":"2026-11-01T20:35:05Z"}"#,
+            "invalid type: null",
+        ),
+        (
+            br#"{"id":"short","source":"tabs","at":"2026-11-01T20:35:05Z"}"#,
+            "invalid video ID 'short'",
+        ),
+        (
+            br#"{"id":"jNQXAC9IVRw","source":"unknown","at":"2026-11-01T20:35:05Z"}"#,
+            "'unknown' is reserved",
+        ),
+        (
+            br#"{"id":"jNQXAC9IVRw","source":"my tabs","at":"2026-11-01T20:35:05Z"}"#,
+            "source name must be 1 to 32 characters",
+        ),
+        (
+            br#"{"id":"jNQXAC9IVRw","source":"tabs","at":"yesterday"}"#,
+            "invalid timestamp 'yesterday'",
+        ),
+        (
+            b"{\"id\":\"jNQXAC9IVRw\",\"source\":\"\xff\",\"at\":\"2026-11-01T20:35:05Z\"}",
+            "invalid unicode",
+        ),
+    ];
+    for (bad, reason) in bad_lines {
+        // The blank second line is skipped but still counted.
+        let mut input = br#"{"id":"fNk_zzaMoSs","source":"hackertube","at":"2026-11-01T20:35:05Z"}
+
+{"id":"dQw4w9WgXcQ","source":"tabs","at":"2026-11-01T20:35:05Z"}
+"#
+        .to_vec();
+        input.extend_from_slice(bad);
+
+        let output = import_sources(&env, &input);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(output.stdout.is_empty());
+        assert!(stderr.contains("invalid input on line 4"), "{stderr}");
+        assert!(stderr.contains(reason), "expected {reason:?} in: {stderr}");
+        assert!(!stderr.contains("line 1 column"), "{stderr}");
+        assert_eq!(
+            all_video_sources(&env),
+            [("fNk_zzaMoSs".into(), "channel".into())]
+        );
+    }
+}
+
+#[test]
+fn source_import_counts_videos_labeled_and_unchanged() {
+    let env = TestEnv::new("source-import-counts");
+    let seed = br#"{"id":"fNk_zzaMoSs","source":"hackertube","at":"2026-11-01T20:35:05Z"}
+"#;
+    let seeded = String::from_utf8(import_sources(&env, seed).stdout).unwrap();
+    assert!(seeded.contains("Labeled: 1 video(s)"), "{seeded}");
+    assert!(seeded.contains("Unchanged: 0 video(s)"), "{seeded}");
+
+    // Five lines, three videos: two new, one already recorded earlier.
+    let mixed = br#"{"id":"fNk_zzaMoSs","source":"tabs","at":"2026-11-03T08:00:00Z"}
+{"id":"dQw4w9WgXcQ","source":"tabs","at":"2026-11-02T08:00:00Z"}
+{"id":"dQw4w9WgXcQ","source":"tabs","at":"2026-11-03T08:00:00Z"}
+{"id":"dQw4w9WgXcQ","source":"takeout","at":"2026-11-01T08:00:00Z"}
+{"id":"jNQXAC9IVRw","source":"takeout","at":"2026-11-01T08:00:00Z"}
+"#;
+    let first = String::from_utf8(import_sources(&env, mixed).stdout).unwrap();
+    assert!(first.contains("Labeled: 2 video(s)"), "{first}");
+    assert!(first.contains("Unchanged: 1 video(s)"), "{first}");
+
+    let repeated = String::from_utf8(import_sources(&env, mixed).stdout).unwrap();
+    assert!(repeated.contains("Labeled: 0 video(s)"), "{repeated}");
+    assert!(repeated.contains("Unchanged: 3 video(s)"), "{repeated}");
+}
