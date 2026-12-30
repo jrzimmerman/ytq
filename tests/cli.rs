@@ -2015,7 +2015,7 @@ fn stats_break_ties_the_same_way_on_every_run() {
     }
 }
 
-/// Two sources and one unlabeled video, with different counts for each.
+/// Two sources and two unlabeled videos, with different counts for each group.
 /// `tabs` has a video first added and opened in January, then again in March.
 fn sourced_history(env: &TestEnv) {
     env.ok(&["add", "--source", "tabs", "tabqueued01"]);
@@ -2042,8 +2042,8 @@ fn sourced_history(env: &TestEnv) {
              ('2025-03-06T09:00:00Z', 'Queued', 'tabrepeat01', NULL),
              ('2025-03-07T09:00:00Z', 'Watched', 'tabrepeat01', 86400),
              ('2025-03-08T09:00:00Z', 'Watched', 'takeopened1', 518400),
-             ('2025-03-09T09:00:00Z', 'Queued', 'plainopened', NULL),
-             ('2025-03-09T10:00:00Z', 'Skipped', 'plainopened', 3600);",
+             ('2025-03-09T09:00:00Z', 'Queued', 'plainskip01', NULL),
+             ('2025-03-09T10:00:00Z', 'Skipped', 'plainskip01', 3600);",
     )
     .unwrap();
 }
