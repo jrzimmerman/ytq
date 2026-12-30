@@ -1936,6 +1936,85 @@ fn stats_separates_readds_and_viewing_sessions_without_inferring_rewatches() {
     assert!(!wrapped.contains("Comfort Video"), "got: {wrapped}");
 }
 
+/// Fourteen days in which every day, weekday, channel count and category ties.
+/// The first event falls on a Wednesday, so "first seen" is not "Monday".
+fn tied_history(env: &TestEnv) {
+    env.ok(&["list"]);
+    let db = rusqlite::Connection::open(env.data_dir().join("ytq.db")).unwrap();
+    let add_event = |timestamp: &str, action: &str, id: &str| {
+        db.execute(
+            "INSERT INTO history (timestamp, action, video_id, time_in_queue_sec)
+             VALUES (?1, ?2, ?3, CASE ?2 WHEN 'Watched' THEN 60 END)",
+            [timestamp, action, id],
+        )
+        .unwrap();
+    };
+    let add_metadata = |id: &str, channel: &str, category: &str| {
+        db.execute(
+            "INSERT INTO metadata (id, title, channel, channel_id, duration, duration_seconds,
+             published_at, category_id, tags, fetched_at, unavailable)
+             VALUES (?1, ?1, ?2, 'UCtest', '', 60, '2024-01-01T00:00:00Z', ?3, '[]',
+                 '2025-01-01T00:00:00Z', 0)",
+            [id, channel, category],
+        )
+        .unwrap();
+    };
+
+    for offset in 0..14 {
+        let date = format!("2025-01-{:02}", 8 + offset);
+        add_event(
+            &format!("{date}T08:00:00Z"),
+            "Queued",
+            &format!("queued{offset:05}"),
+        );
+        for slot in 0..2 {
+            let id = format!("watch{offset:05}{slot}");
+            add_metadata(&id, &format!("Channel {slot}"), &format!("{}", offset % 7));
+            add_event(&format!("{date}T1{slot}:00:00Z"), "Watched", &id);
+        }
+    }
+    // A lone later category, because phases print only when they differ.
+    add_metadata("laterwatch1", "Channel 0", "7");
+    add_event("2025-06-01T10:00:00Z", "Watched", "laterwatch1");
+
+    fs::write(
+        env.data_dir().join("categories.json"),
+        r#"{"0":"Sports","1":"Music","2":"Gaming","3":"Comedy","4":"Travel","5":"News","6":"Film","7":"Education"}"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn stats_break_ties_the_same_way_on_every_run() {
+    let env = TestEnv::new("stats-ties");
+    tied_history(&env);
+
+    // A closed year, so nothing in the report moves with the clock.
+    let basic_args = ["stats", "--year", "2025"];
+    let wrapped_args = ["stats", "--wrapped", "--year", "2025"];
+    let basic = utc_stdout(&env, &basic_args);
+    let wrapped = utc_stdout(&env, &wrapped_args);
+
+    assert!(
+        basic.contains("Most Active Day:   Mon (2 videos added)"),
+        "{basic}"
+    );
+    for line in [
+        "Busiest Day:           2025-01-08 (2 viewing sessions)",
+        "Most Active Weekday:   Mon (2 videos added)",
+        "Discovery Day:         2025-01-08 — you explored 2 different channels",
+        "Q1: Comedy",
+        "Q2: Education",
+    ] {
+        assert!(wrapped.contains(line), "missing {line:?} in: {wrapped}");
+    }
+
+    for _ in 0..5 {
+        assert_eq!(utc_stdout(&env, &basic_args), basic);
+        assert_eq!(utc_stdout(&env, &wrapped_args), wrapped);
+    }
+}
+
 #[test]
 fn stats_rejects_an_inverted_custom_range() {
     let env = TestEnv::new("stats-range");
