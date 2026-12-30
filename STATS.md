@@ -38,6 +38,11 @@ The current stats follow these rules:
   queue timestamp.
 - Metadata duration is reported as video duration, never as time actually
   watched.
+- Ties always resolve the same way, so unchanged data gives an unchanged report.
+  Busiest day and discovery day name the earliest tied date, most active weekday
+  counts from Monday, and category evolution takes the first tied category
+  alphabetically. Channel, category, and tag rankings list tied names
+  alphabetically.
 - The old Comfort Video metric was removed because repeated opens do not reveal
   rewatch intent.
 

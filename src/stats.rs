@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::models::{Action, Event, VideoMeta};
@@ -658,6 +659,9 @@ fn unique_ids_for_action(events: &[&Event], action: &Action) -> Vec<String> {
     ids
 }
 
+// HashMap iteration order changes on every run, so every winner picked from one
+// needs a total order. STATS.md documents how each metric breaks ties.
+
 fn most_active_weekday_for(events: &[&Event], action: &Action) -> Option<(Weekday, usize)> {
     let mut counts: HashMap<Weekday, usize> = HashMap::new();
     for e in events {
@@ -665,7 +669,9 @@ fn most_active_weekday_for(events: &[&Event], action: &Action) -> Option<(Weekda
             *counts.entry(to_local(e.timestamp).weekday()).or_default() += 1;
         }
     }
-    counts.into_iter().max_by_key(|(_, c)| *c)
+    counts
+        .into_iter()
+        .min_by_key(|(day, count)| (Reverse(*count), day.to_monday_zero_offset()))
 }
 
 fn top_channels_from(
@@ -755,7 +761,9 @@ fn busiest_day_for(events: &[&Event], action: &Action) -> Option<(Date, usize)> 
             *counts.entry(date).or_default() += 1;
         }
     }
-    counts.into_iter().max_by_key(|(_, c)| *c)
+    counts
+        .into_iter()
+        .min_by_key(|(date, count)| (Reverse(*count), *date))
 }
 
 fn longest_streak(events: &[&Event]) -> usize {
@@ -1036,9 +1044,9 @@ fn compute_discovery_day(
 
     day_channels
         .into_iter()
-        .filter(|(_, channels)| channels.len() >= 2) // Only interesting if 2+ channels
-        .max_by_key(|(_, channels)| channels.len())
         .map(|(date, channels)| (date, channels.len()))
+        .filter(|(_, count)| *count >= 2) // Only interesting if 2+ channels
+        .min_by_key(|(date, count)| (Reverse(*count), *date))
 }
 
 /// Computes the dominant category per time period (quarters or halves).
@@ -1105,7 +1113,10 @@ fn compute_category_evolution(
             *cat_counts.entry(name).or_default() += 1;
         }
 
-        if let Some((cat, _)) = cat_counts.into_iter().max_by_key(|(_, c)| *c) {
+        if let Some((cat, _)) = cat_counts
+            .into_iter()
+            .min_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)))
+        {
             phases.push(CategoryPhase {
                 period_label: period_label.to_string(),
                 category: cat,
@@ -2602,6 +2613,53 @@ mod tests {
         let refs: Vec<&Event> = events.iter().collect();
         let result = compute_weekend_weekday(&refs);
         assert!(result.is_none());
+    }
+
+    // -- tie-break tests --
+
+    #[test]
+    fn a_higher_count_beats_the_tie_break_order() {
+        // Later in the week, later in the year, and later in the alphabet.
+        let quiet = utc(2025, 1, 6, 10, 0, 0); // Monday
+        let busy = utc(2025, 1, 12, 10, 0, 0); // Sunday
+        let mut events = vec![
+            make_event(Action::Queued, "a", quiet, None),
+            make_event(Action::Queued, "b", busy, None),
+            make_event(Action::Queued, "c", busy, None),
+        ];
+        let mut metadata = HashMap::new();
+        for (id, channel, category, ts) in [
+            ("a", "One", "1", quiet),
+            ("b", "Two", "2", quiet),
+            ("c", "One", "2", busy),
+            ("d", "Two", "2", busy),
+            ("e", "Three", "2", busy),
+            ("f", "One", "1", utc(2025, 12, 1, 10, 0, 0)),
+        ] {
+            metadata.insert(id.to_string(), make_meta(id, channel, category, 60, vec![]));
+            events.push(make_event(Action::Watched, id, ts, Some(0)));
+        }
+        let categories = HashMap::from([
+            ("1".to_string(), "Animals".to_string()),
+            ("2".to_string(), "Travel".to_string()),
+        ]);
+        let refs: Vec<&Event> = events.iter().collect();
+
+        assert_eq!(
+            most_active_weekday_for(&refs, &Action::Queued),
+            Some((Weekday::Sunday, 2))
+        );
+        assert_eq!(
+            busiest_day_for(&refs, &Action::Watched),
+            Some((date(2025, 1, 12), 3))
+        );
+        assert_eq!(
+            compute_discovery_day(&refs, &metadata),
+            Some((date(2025, 1, 12), 3))
+        );
+        let range = DateRange::specific_year(2025).unwrap();
+        let phases = compute_category_evolution(&refs, &metadata, &categories, &range);
+        assert_eq!(phases[0].category, "Travel");
     }
 
     // -- category_evolution tests --
