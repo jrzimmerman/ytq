@@ -2015,6 +2015,120 @@ fn stats_break_ties_the_same_way_on_every_run() {
     }
 }
 
+/// Two sources and one unlabeled video, with different counts for each.
+/// `tabs` has a video first added and opened in January, then again in March.
+fn sourced_history(env: &TestEnv) {
+    env.ok(&["add", "--source", "tabs", "tabqueued01"]);
+    env.ok(&["add", "--source", "takeout", "takequeued1"]);
+    env.ok(&["add", "--source", "takeout", "takequeued2"]);
+    env.ok(&["add", "plainqueue1"]);
+    let db = rusqlite::Connection::open(env.data_dir().join("ytq.db")).unwrap();
+    db.execute_batch(
+        "DELETE FROM history;
+         INSERT INTO video_source (id, source, recorded_at) VALUES
+             ('tabrepeat01', 'tabs', '2025-01-05T09:00:00Z'),
+             ('tabopened01', 'tabs', '2025-03-01T09:00:00Z'),
+             ('takeopened1', 'takeout', '2025-03-02T09:00:00Z');
+         INSERT INTO history (timestamp, action, video_id, time_in_queue_sec) VALUES
+             ('2025-01-05T09:00:00Z', 'Queued', 'tabrepeat01', NULL),
+             ('2025-01-06T09:00:00Z', 'Watched', 'tabrepeat01', 86400),
+             ('2025-03-01T09:00:00Z', 'Queued', 'tabopened01', NULL),
+             ('2025-03-02T09:00:00Z', 'Queued', 'takeopened1', NULL),
+             ('2025-03-03T09:00:00Z', 'Queued', 'takequeued1', NULL),
+             ('2025-03-03T09:01:00Z', 'Queued', 'takequeued2', NULL),
+             ('2025-03-04T09:00:00Z', 'Queued', 'tabqueued01', NULL),
+             ('2025-03-04T09:01:00Z', 'Queued', 'plainqueue1', NULL),
+             ('2025-03-05T09:00:00Z', 'Watched', 'tabopened01', 345600),
+             ('2025-03-06T09:00:00Z', 'Queued', 'tabrepeat01', NULL),
+             ('2025-03-07T09:00:00Z', 'Watched', 'tabrepeat01', 86400),
+             ('2025-03-08T09:00:00Z', 'Watched', 'takeopened1', 518400),
+             ('2025-03-09T09:00:00Z', 'Queued', 'plainopened', NULL),
+             ('2025-03-09T10:00:00Z', 'Skipped', 'plainopened', 3600);",
+    )
+    .unwrap();
+}
+
+// STATS.md, Source Filter: only matching videos count, and their repeats are
+// recognized from their whole history.
+#[test]
+fn stats_source_filter_counts_only_matching_videos_from_their_whole_history() {
+    let env = TestEnv::new("stats-source");
+    sourced_history(&env);
+
+    // added, re-added, unique opens, sessions, queue depth
+    for (filter, period, header, counts) in [
+        ("tabs", "--all-time", "tabs", [3, 1, 2, 3, 1]),
+        ("takeout", "--all-time", "takeout", [3, 0, 1, 1, 2]),
+        ("unknown", "--all-time", "unknown", [2, 0, 0, 0, 1]),
+        (
+            "Tabs,takeout,tabs",
+            "--all-time",
+            "tabs, takeout",
+            [6, 1, 3, 4, 3],
+        ),
+        (
+            "takeout,unknown",
+            "--all-time",
+            "takeout, unknown",
+            [5, 0, 1, 1, 3],
+        ),
+        // The January video repeats in March, so it is neither new nor a first open.
+        ("tabs", "--month=2025-03", "tabs", [2, 1, 1, 2, 1]),
+    ] {
+        for wrapped in [&[][..], &["--wrapped"]] {
+            let mut args = vec!["stats", "--source", filter, period];
+            args.extend(wrapped);
+            let report = utc_stdout(&env, &args);
+            let [added, readded, opened, sessions, depth] = counts;
+            for line in [
+                format!("Source: {header}"),
+                format!("Videos Added:          {added}"),
+                format!("Videos Re-added:       {readded}"),
+                format!("Unique Videos Opened:  {opened}"),
+                format!("Viewing Sessions:      {sessions}"),
+                format!("Queue Depth:           {depth}"),
+            ] {
+                assert!(
+                    report.lines().any(|found| found == line),
+                    "{args:?} is missing {line:?} in: {report}"
+                );
+            }
+        }
+    }
+
+    let unfiltered = env.ok(&["stats", "--all-time"]);
+    assert!(!unfiltered.contains("Source:"), "{unfiltered}");
+    assert!(
+        unfiltered.contains("Videos Added:          8"),
+        "{unfiltered}"
+    );
+}
+
+#[test]
+fn stats_source_filter_combines_with_every_period_flag() {
+    let env = TestEnv::new("stats-source-periods");
+    env.ok(&["add", "--source", "tabs", "aaaaaaaaaa1"]);
+
+    for period in [
+        &[][..],
+        &["--all-time"],
+        &["--week"],
+        &["--month"],
+        &["--month", "2025-03"],
+        &["--year"],
+        &["--year", "2025"],
+        &["--from", "2025-03-01", "--to", "2025-03-31"],
+    ] {
+        for wrapped in [&[][..], &["--wrapped"]] {
+            let args = [&["stats", "--source", "tabs"], period, wrapped].concat();
+            let report = env.ok(&args);
+            let header: Vec<&str> = report.lines().skip(2).take(2).collect();
+            assert!(header[0].starts_with("Period: "), "{args:?}: {report}");
+            assert_eq!(header[1], "Source: tabs", "{args:?}: {report}");
+        }
+    }
+}
+
 #[test]
 fn stats_rejects_an_inverted_custom_range() {
     let env = TestEnv::new("stats-range");
@@ -3043,7 +3157,7 @@ fn source_filter_reports_unrecorded_names_with_recorded_list() {
     env.ok(&["add", "--source", "tabs", "aaaaaaaaaa1"]);
     env.ok(&["add", "--source", "channel", "bbbbbbbbbb2"]);
 
-    for command in SELECTORS {
+    for command in SELECTORS.iter().chain(&["stats"]) {
         let stderr = env.err(&[command, "--source", "tab"]);
         assert!(
             stderr.contains("unknown source 'tab'; recorded sources: channel, tabs"),

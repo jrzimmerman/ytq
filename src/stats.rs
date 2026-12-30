@@ -1239,13 +1239,25 @@ fn compute_watches_per_week(events: &[&Event], range: &DateRange) -> Option<f64>
 // Printing — basic stats
 // ---------------------------------------------------------------------------
 
-pub fn print_basic(stats: &BasicStats, range: &DateRange, has_metadata_available: bool) {
+fn print_source_filter(sources: &[String]) {
+    if !sources.is_empty() {
+        outln!("Source: {}", sources.join(", "));
+    }
+}
+
+pub fn print_basic(
+    stats: &BasicStats,
+    range: &DateRange,
+    sources: &[String],
+    has_metadata_available: bool,
+) {
     outln!("{}", "YTQ Stats".bold());
     outln!("------------------------------");
 
     // Always state the window. `--all` has no bounds, but leaving the line off
     // entirely makes the numbers ambiguous.
     outln!("Period: {}", range.label());
+    print_source_filter(sources);
     outln!();
 
     outln!("Videos Added:          {}", stats.added);
@@ -1314,11 +1326,17 @@ pub fn print_basic(stats: &BasicStats, range: &DateRange, has_metadata_available
 // Printing — wrapped stats
 // ---------------------------------------------------------------------------
 
-pub fn print_wrapped(stats: &WrappedStats, range: &DateRange, has_metadata_available: bool) {
+pub fn print_wrapped(
+    stats: &WrappedStats,
+    range: &DateRange,
+    sources: &[String],
+    has_metadata_available: bool,
+) {
     outln!("{}", "YTQ Wrapped".bold());
     outln!("------------------------------");
 
     outln!("Period: {}", range.label());
+    print_source_filter(sources);
     outln!();
 
     // --- Core counts ---
