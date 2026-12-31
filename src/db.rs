@@ -379,6 +379,14 @@ impl Db {
             .map_err(Into::into)
     }
 
+    /// Returns the recorded source of every labeled video, keyed by video ID.
+    pub fn video_sources(&self) -> Result<HashMap<String, String>> {
+        let mut stmt = self.conn.prepare("SELECT id, source FROM video_source")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<HashMap<_, _>>>()
+            .map_err(Into::into)
+    }
+
     #[cfg(test)]
     pub fn video_source(&self, id: &str) -> Result<Option<String>> {
         self.conn

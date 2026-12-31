@@ -50,6 +50,21 @@ Date-filtered reports still load the complete history before classifying first
 and repeated events. A video first added or opened before the selected period
 therefore cannot be misclassified as new inside that period.
 
+## Source Filter
+
+`ytq stats --source NAME[,NAME...]` reports only on videos from the named
+sources. `unknown` matches videos with no recorded source.
+
+- A video has one source, the earliest recorded. Sources belong to videos, not
+  to events, so re-adding a video from somewhere else still counts under its
+  first source.
+- The filter picks videos, then keeps their complete history and queue entries.
+  First and repeated events are classified exactly as in an unfiltered report.
+- Every figure in the report, queue depth included, covers only the matching
+  videos. The header names the filter.
+- `ytq source import` can label a video or replace its source with an earlier
+  one, which moves the video's past events to that source in later reports.
+
 ## Real-Usage Snapshot
 
 Snapshot captured from the complete history at approximately 2026-08-29

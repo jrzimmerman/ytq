@@ -81,7 +81,7 @@ ytq random
 | `ytq remove <target>` | `d` | `rm`, `delete` | Delete. Removes item by ID or URL matching. |
 | `ytq fetch [target]` | `f` | | Fetch video metadata from YouTube Data API v3. Supports `--json`. |
 | `ytq history` | | | Show queue event history, oldest first. Supports `--json`. |
-| `ytq stats` | `s` | | Metrics. Shows current-year viewing statistics by default. Supports `--wrapped`, `--all-time`, `--week`, `--month`, `--year`, `--from`, `--to`. |
+| `ytq stats` | `s` | | Metrics. Shows current-year viewing statistics by default. Supports `--wrapped`, `--all-time`, `--week`, `--month`, `--year`, `--from`, `--to`, `--source`. |
 | `ytq config <key> <value>` | `c` | | Settings. Keys: `mode`, `offline`, `youtube_api_key`. |
 | `ytq info` | `i` | | Debug. Prints the exact paths where your data is stored. Supports `--json`. |
 
@@ -385,6 +385,21 @@ ytq stats --wrapped --year 2025           # Combine with --wrapped
 
 Years need all four digits. Months and days can be unpadded, so `2026-1` and
 `2026-1-5` work.
+
+**Source filtering** limits stats to videos from the sources you name. It works
+with every period flag and with `--wrapped`, and the report header names the
+filter:
+
+```bash
+ytq stats --source tabs                   # One source, current year
+ytq stats --source tabs,takeout --all-time  # Several sources together
+ytq stats --source unknown --wrapped      # Videos with no recorded source
+```
+
+The names follow the same rules as the shared `--source` filter: an unrecorded
+name fails and lists the recorded sources. Each video counts under its one
+recorded source, so videos labeled later by `ytq source import` move out of
+`unknown`.
 
 `ytq stats --all` and `ytq fetch --all` are deprecated spellings of
 `ytq stats --all-time` and `ytq fetch --queue --history`. They still work, with a

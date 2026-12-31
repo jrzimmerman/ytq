@@ -143,6 +143,8 @@ All basic stats plus:
 - [x] `ytq stats --from 2025-06-01 --to 2025-12-31` — Custom date range
 - [x] All period flags composable with `--wrapped`
 - [x] Conflicting period flags rejected with clear errors
+- [x] `ytq stats --source NAME[,NAME...]` — Only videos from the named sources,
+      composable with every period flag and `--wrapped`
 
 ### Real-Usage Review and Next Wrapped Iteration
 
@@ -175,7 +177,7 @@ Prioritized future Wrapped insights:
 - [ ] Content freshness based on publication-year distributions
 - [ ] Multi-signal personality summaries that can show mixed patterns instead
   of allowing one time-of-day bucket to dominate the result
-- [ ] Record addition source so imports and bulk workflows can be separated from
+- [x] Record addition source so imports and bulk workflows can be separated from
   deliberate individual additions in trend reports
 - [ ] Explore explicit completion or resume actions before adding any completion
   or rewatch analytics

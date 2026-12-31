@@ -704,32 +704,34 @@ pub fn peek(
     Ok(())
 }
 
-pub fn stats(
-    wrapped: bool,
-    all_time: bool,
-    week: bool,
-    month: Option<Option<(i16, i8)>>,
-    year: Option<Option<i16>>,
-    from: Option<Date>,
-    to: Option<Date>,
-) -> Result<()> {
+pub fn stats(wrapped: bool, range: &DateRange, sources: &[String]) -> Result<()> {
     let paths = paths::AppPaths::init()?;
     let db = Db::open(&paths.db_file)?;
-
-    // Resolve date range from flags
-    let range = resolve_date_range(all_time, week, month, year, from, to)?;
+    let sources = selection::resolve_sources(sources, || db.recorded_sources())?;
 
     // Load the complete history. Stats need events before the requested range
     // to distinguish first-time additions/opens from later repeats.
-    let all_events = db.load_history()?;
+    let mut all_events = db.load_history()?;
+    let mut queue_ids = db.queue_ids()?;
+
+    // Filter by video, never by event, so the matching videos keep their whole
+    // history and repeats are still recognized.
+    if !sources.is_empty() {
+        let recorded = db.video_sources()?;
+        let matches = |id: &str| {
+            let source = recorded
+                .get(id)
+                .map_or(selection::UNKNOWN_SOURCE, String::as_str);
+            sources.iter().any(|name| name == source)
+        };
+        all_events.retain(|event| matches(&event.video_id));
+        queue_ids.retain(|id| matches(id));
+    }
     let event_refs: Vec<&Event> = all_events.iter().collect();
 
     // Load metadata + categories (categories.json still lives on disk)
     let metadata = db.load_all_metadata()?;
     let categories = store::load_categories(&paths.categories_file)?;
-
-    // Get current queue video IDs for queue profile stats
-    let queue_ids = db.queue_ids()?;
 
     // Check whether we have any useful metadata (for queue or watched videos)
     let has_metadata = queue_ids
@@ -742,12 +744,11 @@ pub fn stats(
             .any(|e| metadata.get(&e.video_id).is_some_and(|m| !m.unavailable));
 
     if wrapped {
-        let report =
-            stats::compute_wrapped(&event_refs, &queue_ids, &metadata, &categories, &range);
-        stats::print_wrapped(&report, &range, has_metadata);
+        let report = stats::compute_wrapped(&event_refs, &queue_ids, &metadata, &categories, range);
+        stats::print_wrapped(&report, range, &sources, has_metadata);
     } else {
-        let report = stats::compute_basic_for_range(&event_refs, &queue_ids, &metadata, &range);
-        stats::print_basic(&report, &range, has_metadata);
+        let report = stats::compute_basic_for_range(&event_refs, &queue_ids, &metadata, range);
+        stats::print_basic(&report, range, &sources, has_metadata);
     }
 
     Ok(())
@@ -758,7 +759,7 @@ pub fn stats(
 ///
 /// When no date flags are given, defaults to the current year unless
 /// `--all-time` is passed.
-fn resolve_date_range(
+pub fn resolve_date_range(
     all_time: bool,
     week: bool,
     month: Option<Option<(i16, i8)>>,

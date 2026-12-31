@@ -175,6 +175,15 @@ enum Commands {
             value_name = "DATE"
         )]
         to: Option<Date>,
+
+        /// Only count videos from these comma-separated sources (use 'unknown' for videos without a source)
+        #[arg(
+            long,
+            value_name = "NAME[,NAME...]",
+            value_delimiter = ',',
+            value_parser = selection::parse_source_filter
+        )]
+        source: Vec<String>,
     },
 
     /// Update a configuration value
@@ -313,11 +322,13 @@ fn run() -> Result<()> {
             year,
             from,
             to,
+            source,
         } => {
             if all {
                 warn_deprecated("ytq stats --all", "ytq stats --all-time");
             }
-            commands::stats(wrapped, all_time || all, week, month, year, from, to)
+            let range = commands::resolve_date_range(all_time || all, week, month, year, from, to)?;
+            commands::stats(wrapped, &range, &source)
         }
         Commands::Config { key, value } => commands::config(&key, &value),
         Commands::Info { json } => commands::info(json),

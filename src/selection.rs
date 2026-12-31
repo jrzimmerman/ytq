@@ -99,7 +99,10 @@ impl SelectionArgs {
             channel: self.channel.clone(),
             max_duration: self.max_duration,
             min_duration: self.min_duration,
-            sources: resolve_sources(&self.source, load_sources)?,
+            sources: match resolve_sources(&self.source, load_sources)? {
+                names if names.is_empty() => None,
+                names => Some(serde_json::to_string(&names)?),
+            },
         })
     }
 }
@@ -129,14 +132,12 @@ pub fn parse_source_filter(value: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
-fn resolve_sources(
+/// Deduplicates requested source names in the order given and rejects any that
+/// no video carries, so a typo does not read as "no matches".
+pub fn resolve_sources(
     raw: &[String],
     load_sources: impl FnOnce() -> Result<Vec<String>>,
-) -> Result<Option<String>> {
-    if raw.is_empty() {
-        return Ok(None);
-    }
-
+) -> Result<Vec<String>> {
     let mut names = Vec::new();
     for item in raw {
         if !names.contains(item) {
@@ -164,7 +165,7 @@ fn resolve_sources(
         }
     }
 
-    Ok(Some(serde_json::to_string(&names)?))
+    Ok(names)
 }
 
 /// Normalizes free-text matching input, which is always compared lowercase.
